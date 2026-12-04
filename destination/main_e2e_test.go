@@ -168,6 +168,8 @@ func TestCompositeFloatPK(t *testing.T) {
 	startServer(t)
 	runSDKTestCommand(t, fileName)
 	assertTableRowsWithPKColumns(t, tableName, [][]string{
+		// sent as 12.30, 5.0 and 1.0: the update should find the row even though ClickHouse formats them differently
+		{"77", "12.3", "5", "1", "false"},
 		{"144", "300.3", "3.3", "4.4", "false"}},
 		"dec, f32, f64")
 	assertTableColumns(t, tableName, [][]string{

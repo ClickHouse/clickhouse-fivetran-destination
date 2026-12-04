@@ -98,15 +98,24 @@ func GetCSVRowMappingKey(csvRow []string, csvCols *types.CSVColumns, isHistoryMo
 	for i, col := range csvCols.PrimaryKeys {
 		key.WriteString(col.Name)
 		key.WriteRune(':')
-		// reformat UTC datetime as nanos (due to possibly variable precision)
-		if col.Type == pb.DataType_UTC_DATETIME {
+		switch col.Type {
+		case pb.DataType_UTC_DATETIME:
+			// reformat UTC datetime as nanos (due to possibly variable precision)
 			t, err := time.Parse(constants.UTCDateTimeFormat, csvRow[col.Index])
 			if err != nil {
 				return "", fmt.Errorf("can't parse value %s as UTC datetime for column %s: %w",
 					csvRow[col.Index], col.Name, err)
 			}
 			key.WriteString(fmt.Sprint(t.UnixNano()))
-		} else {
+		case pb.DataType_FLOAT, pb.DataType_DOUBLE, pb.DataType_DECIMAL:
+			// the same number can be written in several ways (1.0 vs 1, 12.30 vs 12.3),
+			// so it is parsed and formatted like its GetDatabaseRowMappingKey counterpart
+			value, err := values.Parse(col.Name, col.Type, csvRow[col.Index])
+			if err != nil {
+				return "", err
+			}
+			key.WriteString(fmt.Sprint(value))
+		default:
 			key.WriteString(csvRow[col.Index])
 		}
 		if i < len(csvCols.PrimaryKeys)-1 {
