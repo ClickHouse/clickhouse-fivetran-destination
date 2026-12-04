@@ -69,7 +69,7 @@ The ClickHouse Cloud destination uses
 
 Every column except primary (ordering) keys and Fivetran metadata columns is created
 as [Nullable(T)](https://clickhouse.com/docs/en/sql-reference/data-types/nullable), where `T` is a
-ClickHouse Cloud type based on the [data types mapping](#data-types-mapping).
+ClickHouse Cloud type based on the [data types mapping](#typetransformationmapping).
 
 ### Single primary key in the source table
 
@@ -134,7 +134,7 @@ SETTINGS index_granularity = 8192
 
 Since `_fivetran_id` is unique and there are no other primary key options, it is used as a table sorting key.
 
-Some source connectors define the `_fivetran_id` column themselves with a type other than `STRING`. In that case, the destination column uses the ClickHouse Cloud type that corresponds to the source type according to the [data types mapping](#data-types-mapping).
+Some source connectors define the `_fivetran_id` column themselves with a type other than `STRING`. In that case, the destination column uses the ClickHouse Cloud type that corresponds to the source type according to the [data types mapping](#typetransformationmapping).
 
 ### Selecting the latest version of the data without duplicates
 
