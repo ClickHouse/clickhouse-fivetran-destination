@@ -134,6 +134,8 @@ SETTINGS index_granularity = 8192
 
 Since `_fivetran_id` is unique and there are no other primary key options, it is used as a table sorting key.
 
+Some source connectors define the `_fivetran_id` column themselves with a type other than `STRING`. In that case, the destination column uses the ClickHouse Cloud type that corresponds to the source type according to the [data types mapping](#data-types-mapping).
+
 ### Selecting the latest version of the data without duplicates
 
 `SharedReplacingMergeTree` performs background data deduplication
