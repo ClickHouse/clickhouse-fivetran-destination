@@ -47,10 +47,15 @@ func TestGetClickHouseDataType(t *testing.T) {
 }
 
 func TestGetClickHouseDataTypeFivetranMetadata(t *testing.T) {
-	// Fivetran metadata columns have known types and those are not nullable
-	chType, err := ToClickHouseDataType(&pb.Column{Name: "_fivetran_id"})
+	// Fivetran metadata columns are not nullable. All have known types except _fivetran_id,
+	// which if added, it's always sent as a primary key and takes the request type
+	chType, err := ToClickHouseDataType(&pb.Column{Name: "_fivetran_id", Type: pb.DataType_STRING, PrimaryKey: true})
 	assert.NoError(t, err)
 	assert.Equal(t, "String", chType.Type)
+	assert.Equal(t, "", chType.Comment)
+	chType, err = ToClickHouseDataType(&pb.Column{Name: "_fivetran_id", Type: pb.DataType_LONG, PrimaryKey: true})
+	assert.NoError(t, err)
+	assert.Equal(t, "Int64", chType.Type)
 	assert.Equal(t, "", chType.Comment)
 	chType, err = ToClickHouseDataType(&pb.Column{Name: "_fivetran_synced"})
 	assert.NoError(t, err)

@@ -63,8 +63,8 @@ var (
 	}
 	// FivetranMetadataColumnToClickHouseType
 	// Fivetran metadata columns have known constant names and types, and not Nullable.
+	// _fivetran_id is not listed: Fivetran always sends it as a primary key, with its type in the request.
 	FivetranMetadataColumnToClickHouseType = map[string]ClickHouseType{
-		c.FivetranID:      {Type: c.String},
 		c.FivetranSynced:  {Type: c.DateTimeUTC},
 		c.FivetranDeleted: {Type: c.Bool},
 	}
