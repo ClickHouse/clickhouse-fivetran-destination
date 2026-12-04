@@ -193,6 +193,22 @@ func TestStringPK(t *testing.T) {
 		{"_fivetran_deleted", "Bool", ""}})
 }
 
+// A source connector can define _fivetran_id with its own type instead of the STRING hash that Fivetran adds.
+func TestLongFivetranID(t *testing.T) {
+	fileName := "input_long_fivetran_id.json"
+	tableName := "long_fivetran_id"
+	startServer(t)
+	runSDKTestCommand(t, fileName)
+	assertTableRowsWithFivetranID(t, tableName, [][]string{
+		{"2", "updated", "false"},
+		{"9007199254740993", "qaz", "false"}})
+	assertTableColumns(t, tableName, [][]string{
+		{"_fivetran_id", "Int64", ""},
+		{"s", "Nullable(String)", ""},
+		{"_fivetran_synced", "DateTime64(9, 'UTC')", ""},
+		{"_fivetran_deleted", "Bool", ""}})
+}
+
 func TestCompositePKWithBoolean(t *testing.T) {
 	fileName := "input_composite_pk_with_boolean.json"
 	tableName := "composite_pk_with_boolean"
