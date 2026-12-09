@@ -71,7 +71,7 @@ pull-sdk-tester:
 	docker pull $(SDK_TESTER_IMAGE)
 
 sdk-test:
-	docker run --mount type=bind,source=$$PWD/sdk_tests,target=/data \
+	docker run --rm --mount type=bind,source=$$PWD/sdk_tests,target=/data \
 		-a STDIN -a STDOUT -a STDERR \
 		-e WORKING_DIR=$$PWD/sdk_tests \
 		-e GRPC_HOSTNAME=$(GRPC_HOSTNAME) \
