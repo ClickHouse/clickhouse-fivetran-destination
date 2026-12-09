@@ -19,6 +19,7 @@ import (
 	"fivetran.com/fivetran_sdk/destination/db/config"
 	"fivetran.com/fivetran_sdk/destination/service"
 	pb "fivetran.com/fivetran_sdk/proto"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -167,6 +168,8 @@ func TestCompositeFloatPK(t *testing.T) {
 	startServer(t)
 	runSDKTestCommand(t, fileName)
 	assertTableRowsWithPKColumns(t, tableName, [][]string{
+		// sent as 12.30, 5.0 and 1.0: the update should find the row even though ClickHouse formats them differently
+		{"77", "12.3", "5", "1", "false"},
 		{"144", "300.3", "3.3", "4.4", "false"}},
 		"dec, f32, f64")
 	assertTableColumns(t, tableName, [][]string{
@@ -189,6 +192,22 @@ func TestStringPK(t *testing.T) {
 	assertTableColumns(t, tableName, [][]string{
 		{"i", "Nullable(Int32)", ""},
 		{"s", "String", ""},
+		{"_fivetran_synced", "DateTime64(9, 'UTC')", ""},
+		{"_fivetran_deleted", "Bool", ""}})
+}
+
+// A source connector can define _fivetran_id with its own type instead of the STRING hash that Fivetran adds.
+func TestLongFivetranID(t *testing.T) {
+	fileName := "input_long_fivetran_id.json"
+	tableName := "long_fivetran_id"
+	startServer(t)
+	runSDKTestCommand(t, fileName)
+	assertTableRowsWithFivetranID(t, tableName, [][]string{
+		{"2", "updated", "false"},
+		{"9007199254740993", "qaz", "false"}})
+	assertTableColumns(t, tableName, [][]string{
+		{"_fivetran_id", "Int64", ""},
+		{"s", "Nullable(String)", ""},
 		{"_fivetran_synced", "DateTime64(9, 'UTC')", ""},
 		{"_fivetran_deleted", "Bool", ""}})
 }
@@ -337,7 +356,7 @@ func TestLargeInputFile(t *testing.T) {
 	expectedCSV := generateAndWriteInputFile(t, tableName, 150_000)
 	runSDKTestCommand(t, fmt.Sprintf("%s.json", tableName))
 
-	dbRecordsCSVStr := runQuery(t, fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM tester.%s FINAL ORDER BY id FORMAT CSV", tableName))
+	dbRecordsCSVStr := runQuery(t, fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM "+testSchema+".%s FINAL ORDER BY id FORMAT CSV", tableName))
 	assertDatabaseRecordsFailFast(t, expectedCSV, dbRecordsCSVStr)
 	assertTableColumns(t, tableName, [][]string{
 		{"id", "Int64", ""},
@@ -363,7 +382,7 @@ func TestHistoryMode(t *testing.T) {
 
 	// Verify that records were inserted with correct history mode tracking
 	// Query all columns including history tracking fields
-	query := fmt.Sprintf("SELECT id, name, status, _fivetran_start, _fivetran_end, _fivetran_active FROM tester.%s FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1", tableName)
+	query := fmt.Sprintf("SELECT id, name, status, _fivetran_start, _fivetran_end, _fivetran_active FROM "+testSchema+".%s FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1", tableName)
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "name 1", "TODO", "2025-11-10 20:57:00.000000000", "2025-11-11 20:56:59.999000000", "false"},
@@ -389,7 +408,7 @@ func TestSchemaMigrationsDDL(t *testing.T) {
 		{"operation_time", "Nullable(DateTime64(9, 'UTC'))", ""}})
 
 	// Verify data: amounts were cast from Float64 to Float32, desc column was dropped, operation_time is NULL (added without default)
-	query := "SELECT * EXCEPT _fivetran_synced FROM tester.transaction FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query := "SELECT * EXCEPT _fivetran_synced FROM " + testSchema + ".transaction FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "100.45", "false", "\\N"},
@@ -422,7 +441,7 @@ func TestSchemaMigrationsDML(t *testing.T) {
 	// operation_time checks the Option-B path in handleUpdateColumnValue: a second schema_migration batch
 	// updates it to "2024-01-15T10:30:00.123Z", which must land as 2024-01-15 10:30:00.123000000 in
 	// DateTime64(9, 'UTC') — proving the ISO literal was pre-converted to nanoseconds (not passed raw).
-	query := "SELECT id, amount_renamed, desc, desc_detailed, operation_time FROM tester.transaction FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query := "SELECT id, amount_renamed, desc, desc_detailed, operation_time FROM " + testSchema + ".transaction FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "202.57", "\\N", "\\N", "2024-01-15 10:30:00.123000000"},
@@ -447,7 +466,7 @@ func TestSchemaMigrationsDML(t *testing.T) {
 	// Verify transaction_renamed data: copy_table runs AFTER copy_column, update_column_value,
 	// add_column_with_default_value, and set_column_to_null, but BEFORE rename_column and the
 	// second schema_migration batch that updates operation_time.
-	query = "SELECT id, amount, desc, desc_detailed, operation_time FROM tester.transaction_renamed FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query = "SELECT id, amount, desc, desc_detailed, operation_time FROM " + testSchema + ".transaction_renamed FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr = runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "202.57", "\\N", "\\N", "2005-05-28 20:57:00.000000000"},
@@ -459,7 +478,7 @@ func TestSchemaMigrationsDML(t *testing.T) {
 	}, dbRecordsCSVStr)
 
 	// Verify transaction_drop was dropped
-	query = "SELECT count() FROM system.tables WHERE database = 'tester' AND name = 'transaction_drop' FORMAT CSV"
+	query = "SELECT count() FROM system.tables WHERE database = '" + testSchema + "' AND name = 'transaction_drop' FORMAT CSV"
 	result := runQuery(t, query)
 	require.Contains(t, result, "0")
 }
@@ -503,7 +522,7 @@ func TestSchemaMigrationsSyncModes(t *testing.T) {
 		{"_fivetran_deleted", "Bool", ""}})
 
 	// Verify transaction data after soft_delete(id=20) + migrate_soft_delete_to_history
-	query := "SELECT id, amount, desc, _fivetran_active FROM tester.transaction FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query := "SELECT id, amount, desc, _fivetran_active FROM " + testSchema + ".transaction FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "100.45", "\\N", "true"},
@@ -517,7 +536,7 @@ func TestSchemaMigrationsSyncModes(t *testing.T) {
 	// Verify new_transaction_history data: converted from history back to soft-delete with the
 	// default keep_deleted_rows=false (the SDK tester does not expose keep_deleted_rows, so the
 	// proto's optional bool stays at false on the wire).
-	query = "SELECT id, amount, _fivetran_deleted FROM tester.new_transaction_history FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query = "SELECT id, amount, _fivetran_deleted FROM " + testSchema + ".new_transaction_history FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr = runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "100.45", "false"},
@@ -534,7 +553,7 @@ func TestSchemaMigrationsSyncModes(t *testing.T) {
 	// path converts UTC_DATETIME defaults to nanoseconds rather than forwarding the raw ISO string —
 	// the CSV format "2024-01-15 10:30:00.123000000" is what DateTime64(9,'UTC') prints for the
 	// nanosecond-epoch value of "2024-01-15T10:30:00.123Z".
-	query = "SELECT id, amount, desc, article, next_review, _fivetran_active FROM tester.transaction_history FINAL ORDER BY id, _fivetran_start FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query = "SELECT id, amount, desc, article, next_review, _fivetran_active FROM " + testSchema + ".transaction_history FINAL ORDER BY id, _fivetran_start FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr = runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "100.45", "\\N", "\\N", "\\N", "false"},
@@ -591,7 +610,7 @@ func TestSchemaMigrationsCopyTableRetry(t *testing.T) {
 		{"_fivetran_synced", "DateTime64(9, 'UTC')", ""},
 		{"_fivetran_deleted", "Bool", ""}})
 
-	query := "SELECT id, amount FROM tester.copy_table_retry_copy FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query := "SELECT id, amount FROM " + testSchema + ".copy_table_retry_copy FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "100.45"},
@@ -621,7 +640,7 @@ func TestSchemaMigrationsAddColumnWithDefaultValueExists(t *testing.T) {
 
 	// Every row must carry the *second* default — proves the UPDATE step ran on the
 	// second call even though the ADD was a no-op.
-	query := "SELECT id, amount, note FROM tester.add_col_default_exists FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
+	query := "SELECT id, amount, note FROM " + testSchema + ".add_col_default_exists FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1"
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, [][]string{
 		{"1", "100.45", "second-default"},
@@ -646,25 +665,25 @@ func assertDatabaseRecords(t *testing.T, expectedRecords [][]string, dbRecordsCS
 }
 
 func assertTableRowsWithPK(t *testing.T, tableName string, expectedOutput [][]string) {
-	query := fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM tester.%s FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1", tableName)
+	query := fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM "+testSchema+".%s FINAL ORDER BY id FORMAT CSV SETTINGS select_sequential_consistency=1", tableName)
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, expectedOutput, dbRecordsCSVStr)
 }
 
 func assertTableRowsWithPKColumns(t *testing.T, tableName string, expectedOutput [][]string, pkCol string) {
-	query := fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM tester.%s FINAL ORDER BY %s FORMAT CSV SETTINGS select_sequential_consistency=1", tableName, pkCol)
+	query := fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM "+testSchema+".%s FINAL ORDER BY %s FORMAT CSV SETTINGS select_sequential_consistency=1", tableName, pkCol)
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, expectedOutput, dbRecordsCSVStr)
 }
 
 func assertTableRowsWithFivetranID(t *testing.T, tableName string, expectedOutput [][]string) {
-	query := fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM tester.%s FINAL ORDER BY _fivetran_id FORMAT CSV SETTINGS select_sequential_consistency=1", tableName)
+	query := fmt.Sprintf("SELECT * EXCEPT _fivetran_synced FROM "+testSchema+".%s FINAL ORDER BY _fivetran_id FORMAT CSV SETTINGS select_sequential_consistency=1", tableName)
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, expectedOutput, dbRecordsCSVStr)
 }
 
 func assertTableColumns(t *testing.T, tableName string, expectedOutput [][]string) {
-	query := fmt.Sprintf("SELECT name, type, comment FROM system.columns WHERE database = 'tester' AND table = '%s' FORMAT CSV", tableName)
+	query := fmt.Sprintf("SELECT name, type, comment FROM system.columns WHERE database = '"+testSchema+"' AND table = '%s' FORMAT CSV", tableName)
 	dbRecordsCSVStr := runQuery(t, query)
 	assertDatabaseRecords(t, expectedOutput, dbRecordsCSVStr)
 }
@@ -754,9 +773,24 @@ func generateAndWriteInputFile(t *testing.T, tableName string, n uint) [][]strin
 const dialTimeout = 10 * time.Millisecond
 const maxDialRetries = 300
 
+// Unique per test process: CI runs share one ClickHouse Cloud service and would otherwise drop each other's database.
+var testSchema = "tester_" + strings.ReplaceAll(uuid.New().String(), "-", "_")
+
 var projectRootDir atomic.Value
 var configMap atomic.Value
 var connConfig atomic.Value
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if conf, ok := connConfig.Load().(*config.Config); ok {
+		query := "DROP DATABASE IF EXISTS " + testSchema + " SYNC"
+		out, err := exec.Command("docker", clickHouseClientArgs(conf, query)...).CombinedOutput() //nolint:noctx
+		if err != nil {
+			fmt.Printf("Failed to drop database %s: %v: %s\n", testSchema, err, out)
+		}
+	}
+	os.Exit(code)
+}
 
 func startServer(t *testing.T) {
 	if isPortReady(t, *flags.Port) {
@@ -817,10 +851,7 @@ func readConfig(t *testing.T) *config.Config {
 	return res
 }
 
-func runQuery(t *testing.T, query string) string {
-	t.Logf("Running ClickHouse query: %s", query)
-
-	conf := readConfig(t)
+func clickHouseClientArgs(conf *config.Config, query string) []string {
 	cmdArgs := []string{
 		"exec", "fivetran-destination-clickhouse-server",
 		"clickhouse-client", "--query", query,
@@ -832,7 +863,13 @@ func runQuery(t *testing.T, query string) string {
 	if !conf.Local {
 		cmdArgs = append(cmdArgs, "--secure")
 	}
-	command := exec.CommandContext(t.Context(), "docker", cmdArgs...)
+	return cmdArgs
+}
+
+func runQuery(t *testing.T, query string) string {
+	t.Logf("Running ClickHouse query: %s", query)
+
+	command := exec.CommandContext(t.Context(), "docker", clickHouseClientArgs(readConfig(t), query)...)
 	out, err := command.Output()
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
@@ -869,14 +906,14 @@ func waitPortIsReady(t *testing.T, port uint) {
 }
 
 func runSDKTestCommand(t *testing.T, inputFileName string) {
-	runQuery(t, "DROP DATABASE IF EXISTS tester SYNC")
-	runQuery(t, "CREATE DATABASE IF NOT EXISTS tester")
+	runQuery(t, "DROP DATABASE IF EXISTS "+testSchema+" SYNC")
+	runQuery(t, "CREATE DATABASE IF NOT EXISTS "+testSchema)
 	projectRootDir := getProjectRootDir(t)
 
 	command := exec.CommandContext(t.Context(), "make", "sdk-test")
 	command.Dir = projectRootDir
 	command.Env = os.Environ()
-	command.Env = append(command.Env, fmt.Sprintf("TEST_ARGS=--input-file=%s", inputFileName))
+	command.Env = append(command.Env, fmt.Sprintf("TEST_ARGS=--input-file=%s --schema-name=%s", inputFileName, testSchema))
 
 	t.Logf("Running SDK tester command %s", command.String())
 	_, err := command.Output()

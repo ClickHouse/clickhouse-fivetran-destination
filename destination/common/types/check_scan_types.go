@@ -28,8 +28,6 @@ func CheckScanTypes(
 		}
 		var scanType reflect.Type
 		switch colName {
-		case constants.FivetranID:
-			scanType = scanTypeString
 		case constants.FivetranSynced:
 			scanType = scanTypeTime
 		case constants.FivetranDeleted:

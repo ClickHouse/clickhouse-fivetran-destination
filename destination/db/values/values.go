@@ -143,7 +143,7 @@ func Parse(colName string, colType pb.DataType, val string) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("can't parse value %s as float32 for column %s: %w", val, colName, err)
 		}
-		return result, nil
+		return float32(result), nil
 	case pb.DataType_DOUBLE:
 		result, err := strconv.ParseFloat(val, 64)
 		if err != nil {
