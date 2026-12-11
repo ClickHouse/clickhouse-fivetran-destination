@@ -774,7 +774,10 @@ const dialTimeout = 10 * time.Millisecond
 const maxDialRetries = 300
 
 // Unique per test process: CI runs share one ClickHouse Cloud service and would otherwise drop each other's database.
-var testSchema = "tester_" + strings.ReplaceAll(uuid.New().String(), "-", "_")
+// The 13-digit epoch-millis timestamp is required by the shared instance's hourly cleanup
+// (ClickHouse/integrations and ClickHouse/connectors), which drops databases without one immediately
+// and databases with one only after they are 3 hours old.
+var testSchema = fmt.Sprintf("tester_%d_%s", time.Now().UnixMilli(), uuid.New().String()[:8])
 
 var projectRootDir atomic.Value
 var configMap atomic.Value
