@@ -869,15 +869,32 @@ func clickHouseClientArgs(conf *config.Config, query string) []string {
 func runQuery(t *testing.T, query string) string {
 	t.Logf("Running ClickHouse query: %s", query)
 
-	command := exec.CommandContext(t.Context(), "docker", clickHouseClientArgs(readConfig(t), query)...)
-	out, err := command.Output()
-	var exitError *exec.ExitError
-	if errors.As(err, &exitError) {
-		t.Logf("%s", string(exitError.Stderr))
-		t.FailNow()
+	for attempt := 1; ; attempt++ {
+		command := exec.CommandContext(t.Context(), "docker", clickHouseClientArgs(readConfig(t), query)...)
+		out, err := command.Output()
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			stderr := string(exitError.Stderr)
+			if attempt < replicaLagMaxAttempts && isReplicaLagError(stderr) {
+				t.Logf("Retrying query (attempt %d/%d), replica may be lagging: %s", attempt, replicaLagMaxAttempts, stderr)
+				time.Sleep(replicaLagRetryDelay)
+				continue
+			}
+			t.Logf("%s", stderr)
+			t.FailNow()
+		}
+		require.NoError(t, err)
+		return string(out)
 	}
-	require.NoError(t, err)
-	return string(out)
+}
+
+// On ClickHouse Cloud, each clickhouse-client call may hit a different replica,
+// which can briefly not see a database or table created through another replica.
+const replicaLagMaxAttempts = 10
+const replicaLagRetryDelay = time.Second
+
+func isReplicaLagError(stderr string) bool {
+	return strings.Contains(stderr, "(UNKNOWN_DATABASE)") || strings.Contains(stderr, "(UNKNOWN_TABLE)")
 }
 
 func isPortReady(t *testing.T, port uint) (isOpen bool) {
