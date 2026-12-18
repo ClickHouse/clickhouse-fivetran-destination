@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -240,8 +239,8 @@ func (conn *ClickHouseConnection) ExecBoolQuery(
 // TRUNCATE, etc.) with the standard envelope: a pre-flight WaitAllNodesAvailable check
 // (warns on failure, non-fatal) followed by ExecStatement, and on failure a
 // WaitAllMutationsCompleted fallback that handles ClickHouse error code 341 (incomplete
-// mutation, typically caused by a replica being unavailable during the ALTER), read timeouts,
-// cancellations and rejected same-id retries by waiting for the async mutation to finish.
+// mutation, typically caused by a replica being unavailable during the ALTER) and rejected
+// same-id retries (code 216) by waiting for the async mutation to finish.
 func (conn *ClickHouseConnection) execMutation(
 	ctx context.Context,
 	statement string,
@@ -1120,7 +1119,7 @@ func (conn *ClickHouseConnection) WaitAllNodesAvailable(
 }
 
 // ErrMutationPending wraps the original error when a mutation the client stopped waiting for is still
-// running after the wait bound. Callers must not drop tables the mutation reads from.
+// running when the wait ends. Callers must not drop tables the mutation reads from.
 var ErrMutationPending = errors.New("mutation still pending")
 
 // WaitAllMutationsCompleted waits for all async mutations to complete.
@@ -1129,11 +1128,10 @@ var ErrMutationPending = errors.New("mutation still pending")
 // we will still get the error code 341, which indicates that the mutations will still be completed asynchronously;
 // wait until all the nodes are available again, and all mutations are completed before sending the response.
 //
-// The same applies to every error after which the mutation may still be running on the server (see
-// isMutationPossiblyRunningErr): a read timeout, a cancelled request, or a retry rejected because the first
-// attempt still runs. The wait ignores ctx cancellation because a cancelled ctx is one of the triggers; it is
-// bounded by max-async-mutations-check-retries and async-mutations-check-interval and returns
-// ErrMutationPending when the bound is reached.
+// The same applies to a retry rejected because the first attempt still runs (code 216). Only errors that prove
+// the server accepted the statement trigger the wait, see isMutationAcceptedErr: after any other error, no
+// unfinished mutation does not mean the statement ran. The wait stops when ctx ends or after
+// max-async-mutations-check-retries, and then returns ErrMutationPending.
 func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	ctx context.Context,
 	mutationError error,
@@ -1141,16 +1139,13 @@ func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	tableName string,
 ) error {
 	// disable this check with the local ClickHouse in a Docker; the result will be always empty there
-	if conn.isLocal || !isMutationPossiblyRunningErr(mutationError) {
+	if conn.isLocal || !isMutationAcceptedErr(mutationError) {
 		return mutationError
 	}
-	waitBound := time.Duration(*flags.MaxAsyncMutationsCheckRetries+1) * *flags.AsyncMutationsCheckInterval
-	waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), waitBound)
-	defer cancel()
 	log.Warn(fmt.Sprintf("Waiting for the mutations of %s.%s to complete, cause: %v", schemaName, tableName, mutationError))
 
 	// even though we set alter/mutations_sync=3, we check for all nodes availability and log warning if not all nodes are available
-	err := conn.WaitAllNodesAvailable(waitCtx, schemaName, tableName)
+	err := conn.WaitAllNodesAvailable(ctx, schemaName, tableName)
 	if err != nil {
 		log.Warn(fmt.Sprintf("It seems like not all nodes are available: %v. We strongly recommend to check the cluster health and availability to avoid inconsistency between replicas", err))
 	}
@@ -1163,16 +1158,16 @@ func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	// Measure the total execution (or, more precisely, waiting) time of all the operations here
 	err = benchmark.RunAndNotice(func() error {
 		return retry.OnFalseWithFixedDelay(func() (bool, error) {
-			allCompleted, err := conn.ExecBoolQuery(waitCtx, query, allMutationsCompleted, false)
+			allCompleted, err := conn.ExecBoolQuery(ctx, query, allMutationsCompleted, false)
 			if err != nil {
 				return false, err
 			}
 			return allCompleted, nil
-		}, waitCtx, query, *flags.MaxAsyncMutationsCheckRetries, *flags.AsyncMutationsCheckInterval)
+		}, ctx, query, *flags.MaxAsyncMutationsCheckRetries, *flags.AsyncMutationsCheckInterval)
 	}, string(allMutationsCompleted))
 
 	if err != nil {
-		return fmt.Errorf("%w for %s.%s after %s: %w; initial cause: %w", ErrMutationPending, schemaName, tableName, waitBound, err, mutationError)
+		return fmt.Errorf("%w for %s.%s: %w; initial cause: %w", ErrMutationPending, schemaName, tableName, err, mutationError)
 	}
 	log.Notice(fmt.Sprintf("Mutations of %s.%s completed after the client stopped waiting; the operation succeeded", schemaName, tableName))
 	return nil
@@ -1304,21 +1299,13 @@ func hasDecimalPrefix(colType string) bool {
 	return strings.HasPrefix(colType, "Decimal(") || strings.HasPrefix(colType, "Nullable(Decimal(")
 }
 
-// isMutationPossiblyRunningErr tells whether the statement reached the server and its mutation may still be
-// running although the client got an error: code 341 (mutation not finished because replicas are inactive),
-// code 216 (a retry that reused the query id was rejected because the first attempt is still running), a
-// read timeout, or a cancelled or expired context.
-func isMutationPossiblyRunningErr(err error) bool {
+// isMutationAcceptedErr tells whether err is a server reply proving the statement was accepted although the
+// client got an error: code 341 (mutation not finished because replicas are inactive) or code 216 (a retry
+// that reused the query id was rejected because the first attempt is still running). Timeouts and ended
+// contexts are left out on purpose: they look the same whether or not the statement reached the server.
+func isMutationAcceptedErr(err error) bool {
 	var exception *clickhouse.Exception
-	if errors.As(err, &exception) {
-		return exception.Code == 341 || exception.Code == 216
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		strings.Contains(err.Error(), "i/o timeout")
+	return errors.As(err, &exception) && (exception.Code == 341 || exception.Code == 216)
 }
 
 // isAccessDeniedErr reports whether err is (or wraps) a ClickHouse
