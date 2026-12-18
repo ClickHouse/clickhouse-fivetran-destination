@@ -450,6 +450,17 @@ func TestGetAllMutationsCompletedQuery(t *testing.T) {
 	assert.ErrorContains(t, err, "table name is empty")
 }
 
+func TestGetStagingTableInUseQuery(t *testing.T) {
+	assert.Equal(t,
+		"SELECT toBool((SELECT count() FROM system.mutations WHERE database = 'foo' AND table = 'bar' AND is_done = 0 AND position(command, 'bar_fivetran_tmp_delete_1700000000000') > 0) + (SELECT count() FROM system.processes WHERE position(query, 'bar_fivetran_tmp_delete_1700000000000') > 0 AND position(query, 'system.processes') = 0) > 0)",
+		GetStagingTableInUseQuery("foo", "bar", "bar_fivetran_tmp_delete_1700000000000", true))
+	assert.Equal(t,
+		"SELECT toBool((SELECT count() FROM clusterAllReplicas(default, system.mutations) WHERE database = 'foo' AND table = 'bar' AND is_done = 0 AND position(command, 'bar_fivetran_tmp_delete_1700000000000') > 0) + (SELECT count() FROM clusterAllReplicas(default, system.processes) WHERE position(query, 'bar_fivetran_tmp_delete_1700000000000') > 0 AND position(query, 'system.processes') = 0) > 0)",
+		GetStagingTableInUseQuery("foo", "bar", "bar_fivetran_tmp_delete_1700000000000", false))
+	assert.Contains(t, GetStagingTableInUseQuery("fo'o", "b'ar", "b'ar_fivetran_tmp_delete_1700000000000", true),
+		`database = 'fo''o' AND table = 'b''ar' AND is_done = 0 AND position(command, 'b''ar_fivetran_tmp_delete_1700000000000') > 0`)
+}
+
 func TestGetInsertFromSelectStatement(t *testing.T) {
 	query, err := GetInsertFromSelectStatement("foo", "bar", "qaz", []string{"a", "b"})
 	assert.NoError(t, err)

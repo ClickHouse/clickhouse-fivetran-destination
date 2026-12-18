@@ -848,13 +848,12 @@ func (conn *ClickHouseConnection) UpdateBatch(
 // Created by stageChunk, consumed by the operation's statements (e.g. DeleteOverlappingHistory,
 // CloseActiveHistoryRows), removed by DropStagingTable.
 type StagingTable struct {
-	QualifiedTableName sql.QualifiedTableName
-	Rows               int // rows copied from the file
-	name               string
-	schema             string             // shared with the destination table
-	targetTable        string             // destination table the staged rows are applied to
-	columns            []*types.CSVColumn // staging table columns, in order
-	orderBy            []string           // also the join columns against the destination table
+	Name        string
+	Rows        int                // rows copied from the file
+	schema      string             // shared with the destination table
+	targetTable string             // destination table the staged rows are applied to
+	columns     []*types.CSVColumn // staging table columns, in order
+	orderBy     []string           // also the join columns against the destination table
 }
 
 // NewStagingTable names the staging table <table>_fivetran_tmp_<operation>_<unix millis>. ClickHouse 26.3
@@ -877,15 +876,18 @@ func NewStagingTable(schemaName string, tableName string, operation string, colu
 			base = prefix + "_" + hash
 		}
 	}
-	name := base + suffix
-	qualifiedTableName, err := sql.GetQualifiedTableName(schemaName, name)
-	if err != nil {
+	staging := &StagingTable{Name: base + suffix, schema: schemaName, targetTable: tableName, columns: columns, orderBy: orderBy}
+	if _, err := staging.qualifiedName(); err != nil {
 		return nil, err
 	}
-	return &StagingTable{QualifiedTableName: qualifiedTableName, name: name, schema: schemaName, targetTable: tableName, columns: columns, orderBy: orderBy}, nil
+	return staging, nil
 }
 
 const maxTableNameLength = 213
+
+func (s *StagingTable) qualifiedName() (sql.QualifiedTableName, error) {
+	return sql.GetQualifiedTableName(s.schema, s.Name)
+}
 
 // OrderBy are the key column names
 func (s *StagingTable) OrderBy() []string {
@@ -910,6 +912,10 @@ func (conn *ClickHouseConnection) stageChunk(
 		if err != nil {
 			return nil, err
 		}
+		qualifiedStagingTableName, err := staging.qualifiedName()
+		if err != nil {
+			return nil, err
+		}
 		limit := int(*flags.StagingBatchSize)
 		for staging.Rows < limit {
 			batch, err := reader.ReadBatch(min(*flags.WriteBatchSize, uint(limit-staging.Rows)))
@@ -917,7 +923,7 @@ func (conn *ClickHouseConnection) stageChunk(
 				break
 			}
 			if err == nil && staging.Rows == 0 {
-				createStmt := sql.GetCreateStagingTableStatement(staging.QualifiedTableName, staging.columns, staging.orderBy, driverColumns)
+				createStmt := sql.GetCreateStagingTableStatement(qualifiedStagingTableName, staging.columns, staging.orderBy, driverColumns)
 				if err = conn.ExecStatement(ctx, createStmt, stagingCreate, false); err != nil {
 					return nil, err
 				}
@@ -926,10 +932,10 @@ func (conn *ClickHouseConnection) stageChunk(
 				staging.Rows += len(batch)
 				log.Notice(fmt.Sprintf("[%s] Read batch of %d rows (total so far: %d)", stagingChunk, len(batch), staging.Rows))
 				toRow := func(csvRow []string) ([]any, error) { return ToStagingRow(csvRow, staging.columns) }
-				err = conn.InsertBatch(ctx, staging.QualifiedTableName, mapErr(slices.Values(batch), toRow), string(stagingInsert))
+				err = conn.InsertBatch(ctx, qualifiedStagingTableName, mapErr(slices.Values(batch), toRow), string(stagingInsert))
 			}
 			if err != nil {
-				conn.DropStagingTable(ctx, staging)
+				conn.DropStagingTable(ctx, staging, false)
 				return nil, err
 			}
 		}
@@ -940,14 +946,32 @@ func (conn *ClickHouseConnection) stageChunk(
 	}, string(stagingChunk))
 }
 
-// DropStagingTable drops the staging table even if ctx is already cancelled. Callers must not drop a table a
-// mutation still reads from (ErrMutationPending): the mutation would get stuck. A leftover helper table is
-// clutter, not a data issue, so failures are only logged.
-func (conn *ClickHouseConnection) DropStagingTable(ctx context.Context, staging *StagingTable) {
+// DropStagingTable drops the staging table of a finished chunk, even if ctx is already cancelled.
+// mutationFailed tells that a mutation reading from it returned an error. That mutation may still be running
+// on the server (a cancelled request does not stop it) and gets stuck if it loses its staging table. So the
+// table is then only dropped when nothing uses it, checked once; otherwise it is kept.
+// A leftover helper table is clutter, not a data issue, so failures are only logged.
+func (conn *ClickHouseConnection) DropStagingTable(ctx context.Context, staging *StagingTable, mutationFailed bool) {
 	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	if err := conn.DropTable(dropCtx, staging.QualifiedTableName); err != nil {
-		log.Warn(fmt.Sprintf("[%s] Failed to drop staging table %s: %v", stagingChunk, staging.QualifiedTableName, err))
+	if mutationFailed {
+		query := sql.GetStagingTableInUseQuery(staging.schema, staging.targetTable, staging.Name, conn.isLocal)
+		inUse, err := conn.ExecBoolQuery(dropCtx, query, stagingInUse, false)
+		if err != nil {
+			log.Warn(fmt.Sprintf("[%s] Keeping staging table %s.%s: could not check whether a mutation still reads from it: %v. Drop it once no unfinished mutation in system.mutations references it", stagingChunk, staging.schema, staging.Name, err))
+			return
+		}
+		if inUse {
+			log.Warn(fmt.Sprintf("[%s] Keeping staging table %s.%s: a mutation or statement still reads from it. Drop it once no unfinished mutation in system.mutations references it", stagingChunk, staging.schema, staging.Name))
+			return
+		}
+	}
+	qualifiedStagingTableName, err := staging.qualifiedName()
+	if err == nil {
+		err = conn.DropTable(dropCtx, qualifiedStagingTableName)
+	}
+	if err != nil {
+		log.Warn(fmt.Sprintf("[%s] Failed to drop staging table %s.%s: %v", stagingChunk, staging.schema, staging.Name, err))
 	}
 }
 
@@ -981,7 +1005,11 @@ func (conn *ClickHouseConnection) HardDelete(
 	if err != nil {
 		return err
 	}
-	statement := sql.GetHardDeleteStatement(qualifiedTableName, staging.QualifiedTableName, staging.OrderBy())
+	qualifiedStagingTableName, err := staging.qualifiedName()
+	if err != nil {
+		return err
+	}
+	statement := sql.GetHardDeleteStatement(qualifiedTableName, qualifiedStagingTableName, staging.OrderBy())
 	return conn.execMutation(ctx, statement, schemaName, table.Name, hardDelete)
 }
 
@@ -1051,7 +1079,11 @@ func (conn *ClickHouseConnection) DeleteOverlappingHistory(
 	if err != nil {
 		return err
 	}
-	statement := sql.GetDeleteOverlappingHistoryStatement(qualifiedTableName, staging.QualifiedTableName, staging.OrderBy())
+	qualifiedStagingTableName, err := staging.qualifiedName()
+	if err != nil {
+		return err
+	}
+	statement := sql.GetDeleteOverlappingHistoryStatement(qualifiedTableName, qualifiedStagingTableName, staging.OrderBy())
 	return conn.execMutation(ctx, statement, schemaName, table.Name, earliestStartDelete)
 }
 
@@ -1068,11 +1100,15 @@ func (conn *ClickHouseConnection) CloseActiveHistoryRows(
 	if err != nil {
 		return err
 	}
+	qualifiedStagingTableName, err := staging.qualifiedName()
+	if err != nil {
+		return err
+	}
 	columnNames := make([]string, 0, len(driverColumns.Columns))
 	for _, col := range driverColumns.Columns {
 		columnNames = append(columnNames, col.Name)
 	}
-	statement, err := sql.GetCloseActiveHistoryRowsStatement(qualifiedTableName, staging.QualifiedTableName, columnNames, staging.OrderBy(), endColumn)
+	statement, err := sql.GetCloseActiveHistoryRowsStatement(qualifiedTableName, qualifiedStagingTableName, columnNames, staging.OrderBy(), endColumn)
 	if err != nil {
 		return err
 	}
@@ -1118,10 +1154,6 @@ func (conn *ClickHouseConnection) WaitAllNodesAvailable(
 	return nil
 }
 
-// ErrMutationPending wraps the original error when a mutation the client stopped waiting for is still
-// running when the wait ends. Callers must not drop tables the mutation reads from.
-var ErrMutationPending = errors.New("mutation still pending")
-
 // WaitAllMutationsCompleted waits for all async mutations to complete.
 // If mutation_sync=3 and alter_sync=3 is not enough if
 // one of the nodes went down exactly at the time of the ALTER TABLE statement execution,
@@ -1130,8 +1162,8 @@ var ErrMutationPending = errors.New("mutation still pending")
 //
 // The same applies to a retry rejected because the first attempt still runs (code 216). Only errors that prove
 // the server accepted the statement trigger the wait, see isMutationAcceptedErr: after any other error, no
-// unfinished mutation does not mean the statement ran. The wait stops when ctx ends or after
-// max-async-mutations-check-retries, and then returns ErrMutationPending.
+// unfinished mutation does not mean the statement ran. The wait stops with an error when ctx ends or after
+// max-async-mutations-check-retries.
 func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	ctx context.Context,
 	mutationError error,
@@ -1167,7 +1199,7 @@ func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	}, string(allMutationsCompleted))
 
 	if err != nil {
-		return fmt.Errorf("%w for %s.%s: %w; initial cause: %w", ErrMutationPending, schemaName, tableName, err, mutationError)
+		return fmt.Errorf("error while waiting for all mutations of %s.%s to be completed: %w; initial cause: %w", schemaName, tableName, err, mutationError)
 	}
 	log.Notice(fmt.Sprintf("Mutations of %s.%s completed after the client stopped waiting; the operation succeeded", schemaName, tableName))
 	return nil
@@ -1353,6 +1385,7 @@ const (
 	stagingChunk               connectionOpType = "Staging(Chunk)"
 	stagingCreate              connectionOpType = "Staging(Create table)"
 	stagingInsert              connectionOpType = "Staging(Insert)"
+	stagingInUse               connectionOpType = "Staging(In use)"
 	earliestStartDelete        connectionOpType = "EarliestStart(Delete overlapping versions)"
 	historyCloseActive         connectionOpType = "History(Close active rows)"
 	getColumnTypesWithIndexMap connectionOpType = "GetColumnTypes"

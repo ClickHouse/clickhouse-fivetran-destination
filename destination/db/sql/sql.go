@@ -518,6 +518,23 @@ func GetAllMutationsCompletedQuery(
 	), nil
 }
 
+// GetStagingTableInUseQuery tells whether an unfinished mutation of tableName or a running statement
+// references stagingTableName. A statement shows up in system.processes from before its mutation exists until
+// after it finishes. The query excludes itself through its own mention of system.processes. Sample generated query:
+func GetStagingTableInUseQuery(schemaName string, tableName string, stagingTableName string, isLocal bool) string {
+	var mutations, processes string
+	if isLocal {
+		mutations, processes = "system.mutations", "system.processes"
+	} else {
+		mutations, processes = "clusterAllReplicas(default, system.mutations)", "clusterAllReplicas(default, system.processes)"
+	}
+	staging := values.QuoteAndEscapeString(stagingTableName)
+	return fmt.Sprintf(
+		"SELECT toBool((SELECT count() FROM %s WHERE database = %s AND table = %s AND is_done = 0 AND position(command, %s) > 0) + (SELECT count() FROM %s WHERE position(query, %s) > 0 AND position(query, 'system.processes') = 0) > 0)",
+		mutations, values.QuoteAndEscapeString(schemaName), values.QuoteAndEscapeString(tableName), staging, processes, staging,
+	)
+}
+
 // GetInsertFromSelectStatement generates an INSERT ... SELECT FROM ... FINAL statement
 // used to rebuild a table during migrations (PK change in AlterTable, MigrateCopyTable).
 func GetInsertFromSelectStatement(

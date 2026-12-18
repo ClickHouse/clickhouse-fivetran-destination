@@ -44,7 +44,6 @@ func TestWaitAllMutationsCompletedKeepsUnprovenErrors(t *testing.T) {
 	conn := &ClickHouseConnection{}
 	for _, mutationErr := range []error{context.Canceled, context.DeadlineExceeded, timeoutError{}} {
 		err := conn.WaitAllMutationsCompleted(t.Context(), mutationErr, "schema", "table")
-		require.ErrorIs(t, err, mutationErr)
-		require.NotErrorIs(t, err, ErrMutationPending)
+		require.Equal(t, mutationErr, err)
 	}
 }

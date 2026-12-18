@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -521,20 +520,22 @@ func (s *Server) processEarliestStartFilesForHistoryBatch(
 }
 
 // applyEarliestStartChunk runs both earliest-start passes against one staged chunk and drops the staging table,
-// unless a mutation that reads from it is still running.
+// see db.DropStagingTable.
 func (s *Server) applyEarliestStartChunk(
 	ctx context.Context,
 	in *pb.WriteHistoryBatchRequest,
 	conn *db.ClickHouseConnection,
 	staging *db.StagingTable,
 	driverColumns *types.DriverColumns,
-) (err error) {
-	defer func() { s.dropStagingUnlessPending(ctx, conn, staging, writeHistoryBatchEarliestStartOp, err) }()
-	log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s", writeHistoryBatchEarliestStartOp, staging.Rows, staging.QualifiedTableName))
+) error {
+	mutationFailed := false
+	defer func() { conn.DropStagingTable(ctx, staging, mutationFailed) }()
+	log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s.%s", writeHistoryBatchEarliestStartOp, staging.Rows, in.SchemaName, staging.Name))
 
 	// First pass: hard delete overlapping records
 	log.Notice(fmt.Sprintf("[%s] Executing DeleteOverlappingHistory for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
 	if err := conn.DeleteOverlappingHistory(ctx, in.SchemaName, in.Table, staging); err != nil {
+		mutationFailed = true
 		return fmt.Errorf("[%s] DeleteOverlappingHistory failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
 	}
 
@@ -747,8 +748,8 @@ func (s *Server) processDeleteFiles(
 							break
 						}
 						if err := func() (err error) {
-							defer func() { s.dropStagingUnlessPending(ctx, conn, staging, writeBatchDeleteOp, err) }()
-							log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s", writeBatchDeleteOp, staging.Rows, staging.QualifiedTableName))
+							defer func() { conn.DropStagingTable(ctx, staging, err != nil) }()
+							log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s.%s", writeBatchDeleteOp, staging.Rows, in.SchemaName, staging.Name))
 							log.Notice(fmt.Sprintf("[%s] Executing HardDelete for %s.%s", writeBatchDeleteOp, in.SchemaName, in.Table.Name))
 							if err := conn.HardDelete(ctx, in.SchemaName, in.Table, staging); err != nil {
 								return fmt.Errorf("[%s] HardDelete failed for %s.%s: %w", writeBatchDeleteOp, in.SchemaName, in.Table.Name, err)
@@ -818,8 +819,8 @@ func (s *Server) processDeleteFilesForHistoryBatch(
 							break
 						}
 						if err := func() error {
-							defer conn.DropStagingTable(ctx, staging)
-							log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s", writeHistoryBatchDeleteOp, staging.Rows, staging.QualifiedTableName))
+							defer conn.DropStagingTable(ctx, staging, false)
+							log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s.%s", writeHistoryBatchDeleteOp, staging.Rows, in.SchemaName, staging.Name))
 							log.Notice(fmt.Sprintf("[%s] Executing CloseActiveHistoryRows for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
 							if err := conn.CloseActiveHistoryRows(ctx, in.SchemaName, in.Table, staging, driverColumns, constants.FivetranEnd); err != nil {
 								return fmt.Errorf("[%s] CloseActiveHistoryRows failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
@@ -853,17 +854,6 @@ func (s *Server) processDeleteFilesForHistoryBatch(
 		log.Notice(fmt.Sprintf("[%s] Completed processing all delete files for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
 	}
 	return nil
-}
-
-// dropStagingUnlessPending drops the staging table of a finished chunk. When the chunk's mutation is still
-// running after the client stopped waiting for it (db.ErrMutationPending), the table is kept: the mutation
-// reads from it and would get stuck without it. Defer it in a closure so the function's named error is read on return.
-func (s *Server) dropStagingUnlessPending(ctx context.Context, conn *db.ClickHouseConnection, staging *db.StagingTable, op writeBatchOpType, err error) {
-	if errors.Is(err, db.ErrMutationPending) {
-		log.Warn(fmt.Sprintf("[%s] Keeping staging table %s: a mutation still reads from it; drop it once system.mutations shows the mutation done", op, staging.QualifiedTableName))
-		return
-	}
-	conn.DropStagingTable(ctx, staging)
 }
 
 type emptyCSVWarnParams struct {

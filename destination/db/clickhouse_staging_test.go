@@ -14,7 +14,7 @@ func stagingName(t *testing.T, schema, table, operation string) string {
 	t.Helper()
 	staging, err := NewStagingTable(schema, table, operation, nil, nil)
 	require.NoError(t, err)
-	return staging.name
+	return staging.Name
 }
 
 func TestNewStagingTableName(t *testing.T) {
