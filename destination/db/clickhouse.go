@@ -14,7 +14,6 @@ import (
 
 	"fivetran.com/fivetran_sdk/destination/common"
 	"fivetran.com/fivetran_sdk/destination/common/benchmark"
-	"fivetran.com/fivetran_sdk/destination/common/constants"
 	csvfile "fivetran.com/fivetran_sdk/destination/common/csv"
 	"fivetran.com/fivetran_sdk/destination/common/fivetran"
 	"fivetran.com/fivetran_sdk/destination/common/flags"
@@ -841,212 +840,6 @@ func (conn *ClickHouseConnection) UpdateBatch(
 	}, string(insertBatchUpdate))
 }
 
-// HardDelete is called when processing "delete" CSVs.
-// Uses lightweight deletes to remove records from the table.
-// See also: sql.GetHardDeleteStatement
-func (conn *ClickHouseConnection) HardDelete(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	csvColumns *types.CSVColumns,
-) (int, error) {
-	return benchmark.RunAndNoticeWithData(func() (int, error) {
-		qualifiedTableName, err := sql.GetQualifiedTableName(schemaName, table.Name)
-		if err != nil {
-			return 0, err
-		}
-		err = conn.WaitAllNodesAvailable(ctx, schemaName, table.Name)
-		if err != nil {
-			log.Warn(fmt.Sprintf("It seems like not all nodes are available: %v. We strongly recommend to check the cluster health and availability to avoid inconsistency between replicas", err))
-		}
-		totalRows := 0
-		for {
-			batch, err := reader.ReadBatch(*flags.HardDeleteBatchSize)
-			if err != nil {
-				return totalRows, err
-			}
-			if batch == nil {
-				break
-			}
-			totalRows += len(batch)
-			log.Notice(fmt.Sprintf("[%s] Read batch of %d rows (total so far: %d)", insertBatchHardDelete, len(batch), totalRows))
-			statement, err := sql.GetHardDeleteStatement(batch, csvColumns, qualifiedTableName)
-			if err != nil {
-				return totalRows, err
-			}
-			err = conn.ExecStatement(ctx, statement, insertBatchHardDeleteTask, true)
-			if err != nil {
-				waitErr := conn.WaitAllMutationsCompleted(ctx, err, schemaName, table.Name)
-				if waitErr != nil {
-					return totalRows, waitErr
-				}
-				return totalRows, nil
-			}
-		}
-		return totalRows, nil
-	}, string(insertBatchHardDelete))
-}
-
-// HardDeleteForEarliestStartHistory is similar to HardDelete but includes a timestamp condition
-// for each row, combining primary key equality checks with a timestamp comparison.
-// This is useful for deleting records that match both the primary key and a timestamp threshold.
-// See also: sql.GetHardDeleteWithTimestampStatement
-func (conn *ClickHouseConnection) HardDeleteForEarliestStartHistory(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	csvColumns *types.CSVColumns,
-) (int, error) {
-	return benchmark.RunAndNoticeWithData(func() (int, error) {
-		qualifiedTableName, err := sql.GetQualifiedTableName(schemaName, table.Name)
-		if err != nil {
-			return 0, err
-		}
-
-		fivetranStartIndex, fivetranStartType, err := findColumnInCSV(csvColumns, constants.FivetranStart)
-		if err != nil {
-			return 0, err
-		}
-
-		err = conn.WaitAllNodesAvailable(ctx, schemaName, table.Name)
-		if err != nil {
-			log.Warn(fmt.Sprintf("It seems like not all nodes are available: %v. We strongly recommend to check the cluster health and availability to avoid inconsistency between replicas", err))
-		}
-
-		totalRows := 0
-		for {
-			batch, err := reader.ReadBatch(*flags.HardDeleteBatchSize)
-			if err != nil {
-				return totalRows, err
-			}
-			if batch == nil {
-				break
-			}
-			totalRows += len(batch)
-			log.Notice(fmt.Sprintf("[%s] Read batch of %d rows (total so far: %d)", insertBatchHardDelete, len(batch), totalRows))
-			statement, err := sql.GetHardDeleteWithTimestampStatement(
-				batch,
-				csvColumns,
-				qualifiedTableName,
-				constants.FivetranStart,
-				fivetranStartIndex,
-				fivetranStartType,
-			)
-			if err != nil {
-				return totalRows, err
-			}
-			err = conn.ExecStatement(ctx, statement, insertBatchHardDeleteTask, true)
-			if err != nil {
-				waitErr := conn.WaitAllMutationsCompleted(ctx, err, schemaName, table.Name)
-				if waitErr != nil {
-					return totalRows, waitErr
-				}
-				return totalRows, nil
-			}
-		}
-		return totalRows, nil
-	}, string(insertBatchHardDelete))
-}
-
-// UpdateForEarliestStartHistory updates history records by setting _fivetran_active to FALSE and
-// _fivetran_end to the timestamp from the CSV (typically _fivetran_start - 1).
-// This is used for history mode tables to close out existing active records when new versions arrive.
-//
-// The CSV should contain:
-// - Primary key columns to identify which records to update
-// - An "end timestamp" column (typically calculated as _fivetran_start - 1 of the new record)
-//
-// Example UPDATE generated:
-//
-//	ALTER TABLE schema.table UPDATE
-//	  _fivetran_active = FALSE,
-//	  _fivetran_end = CASE
-//	    WHEN id = 1 THEN T1 - 1
-//	    WHEN id = 2 THEN T2 - 1
-//	  END
-//	WHERE id IN (1, 2) AND _fivetran_active = TRUE
-//
-// See also: sql.GetUpdateHistoryActiveStatement
-func (conn *ClickHouseConnection) UpdateForEarliestStartHistory(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	csvColumns *types.CSVColumns,
-	fivetranStartColumnName string,
-) (int, error) {
-	return benchmark.RunAndNoticeWithData(func() (int, error) {
-		qualifiedTableName, err := sql.GetQualifiedTableName(schemaName, table.Name)
-		if err != nil {
-			return 0, err
-		}
-
-		// Find the _fivetran_start column index and type
-		fivetranStartColumnIndex, fivetranStartColumnType, err := findColumnInCSV(csvColumns, fivetranStartColumnName)
-		if err != nil {
-			return 0, err
-		}
-
-		// even though we set alter/mutations_sync=3, we check for all nodes availability and log warning if not all nodes are available
-		err = conn.WaitAllNodesAvailable(ctx, schemaName, table.Name)
-		if err != nil {
-			log.Warn(fmt.Sprintf("It seems like not all nodes are available: %v. We strongly recommend to check the cluster health and availability to avoid inconsistency between replicas", err))
-		}
-
-		totalRows := 0
-		for {
-			// Use MutationBatchSize for ALTER TABLE UPDATE mutations to avoid generating
-			// extremely large SQL statements that can cause ClickHouse OOM during AST parsing
-			batch, err := reader.ReadBatch(*flags.MutationBatchSize)
-			if err != nil {
-				return totalRows, err
-			}
-			if batch == nil {
-				break
-			}
-			totalRows += len(batch)
-			log.Notice(fmt.Sprintf("[%s] Read batch of %d rows (total so far: %d)", updateHistoryBatch, len(batch), totalRows))
-			statement, err := sql.GetUpdateHistoryActiveStatement(
-				batch,
-				csvColumns,
-				qualifiedTableName,
-				fivetranStartColumnIndex,
-				fivetranStartColumnType,
-			)
-			if err != nil {
-				return totalRows, err
-			}
-			err = conn.ExecStatement(ctx, statement, updateHistoryBatch, true)
-			if err != nil {
-				waitErr := conn.WaitAllMutationsCompleted(ctx, err, schemaName, table.Name)
-				if waitErr != nil {
-					return totalRows, waitErr
-				}
-				return totalRows, nil
-			}
-		}
-		return totalRows, nil
-	}, string(updateHistoryBatch))
-}
-
-// findColumnInCSV searches for a column by name in csvColumns and returns its index and type.
-// Returns an error if the column is not found.
-func findColumnInCSV(csvColumns *types.CSVColumns, columnName string) (uint, pb.DataType, error) {
-	if csvColumns == nil || csvColumns.All == nil {
-		return 0, pb.DataType_UNSPECIFIED, fmt.Errorf("csvColumns is nil or empty")
-	}
-
-	for _, col := range csvColumns.All {
-		if col.Name == columnName {
-			return col.Index, col.Type, nil
-		}
-	}
-
-	return 0, pb.DataType_UNSPECIFIED, fmt.Errorf("column %s not found in CSV columns", columnName)
-}
-
 // WaitAllNodesAvailable
 // Before alter/mutation_sync=3 were introduced, we used to check and wait for all replicas to be active, in order to avoid errors like: using the query generated by sql.GetAllReplicasActiveQuery, and retrying it until all the replicas are active,
 //
@@ -1306,9 +1099,13 @@ const (
 	insertBatchReplaceTask     connectionOpType = "InsertBatch(Replace task)"
 	insertBatchUpdate          connectionOpType = "InsertBatch(Update)"
 	insertBatchUpdateTask      connectionOpType = "InsertBatch(Update task)"
-	insertBatchHardDelete      connectionOpType = "InsertBatch(Hard delete)"
-	insertBatchHardDeleteTask  connectionOpType = "InsertBatch(Hard delete task)"
-	updateHistoryBatch         connectionOpType = "UpdateHistoryBatch"
+	hardDelete                 connectionOpType = "HardDelete"
+	stagingChunk               connectionOpType = "Staging(Chunk)"
+	stagingCreate              connectionOpType = "Staging(Create table)"
+	stagingInsert              connectionOpType = "Staging(Insert)"
+	stagingInUse               connectionOpType = "Staging(In use)"
+	earliestStartDelete        connectionOpType = "EarliestStart(Delete overlapping versions)"
+	historyCloseActive         connectionOpType = "History(Close active rows)"
 	getColumnTypesWithIndexMap connectionOpType = "GetColumnTypes"
 	selectByPrimaryKeys        connectionOpType = "SelectByPrimaryKeys"
 	getUserGrants              connectionOpType = "GetUserGrants"

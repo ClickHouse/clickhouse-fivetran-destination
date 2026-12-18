@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"fivetran.com/fivetran_sdk/destination/common/benchmark"
-	"fivetran.com/fivetran_sdk/destination/common/constants"
 	csvreader "fivetran.com/fivetran_sdk/destination/common/csv"
 	"fivetran.com/fivetran_sdk/destination/common/log"
 	"fivetran.com/fivetran_sdk/destination/common/types"
@@ -471,35 +470,20 @@ func (s *Server) processEarliestStartFilesForHistoryBatch(
 			for fileIdx, earliestStartFile := range in.EarliestStartFiles {
 				log.Notice(fmt.Sprintf("[%s] Processing file %d/%d: %s", writeHistoryBatchEarliestStartOp, fileIdx+1, len(in.EarliestStartFiles), earliestStartFile))
 				if err := func() error {
-					// First pass: hard delete overlapping records
-					deleteReader, err := csvreader.NewCSVFileReader(earliestStartFile, in.Keys, compression, encryption)
+					reader, err := csvreader.NewCSVFileReader(earliestStartFile, in.Keys, compression, encryption)
 					if err != nil {
 						return fmt.Errorf("[%s] Failed to open CSV file %s: %w", writeHistoryBatchEarliestStartOp, earliestStartFile, err)
 					}
-					defer deleteReader.Close()
-					csvColumns, err := types.MakeCSVColumns(deleteReader.Header(), driverColumns, metadata.ColumnsMap, false)
+					defer reader.Close()
+					csvColumns, err := types.MakeCSVColumns(reader.Header(), driverColumns, metadata.ColumnsMap, false)
 					if err != nil {
 						return fmt.Errorf("[%s] Failed to make CSV columns for file %s: %w", writeHistoryBatchEarliestStartOp, earliestStartFile, err)
 					}
-					log.Notice(fmt.Sprintf("[%s] Executing HardDeleteForEarliestStartHistory for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
-					deleteRows, err := conn.HardDeleteForEarliestStartHistory(ctx, in.SchemaName, in.Table, deleteReader, csvColumns)
+					log.Notice(fmt.Sprintf("[%s] Executing ApplyEarliestStartHistory for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
+					totalRows, err := conn.ApplyEarliestStartHistory(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
 					if err != nil {
-						return fmt.Errorf("[%s] HardDeleteForEarliestStartHistory failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
+						return fmt.Errorf("[%s] ApplyEarliestStartHistory failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
 					}
-
-					// Second pass: update active records
-					updateReader, err := csvreader.NewCSVFileReader(earliestStartFile, in.Keys, compression, encryption)
-					if err != nil {
-						return fmt.Errorf("[%s] Failed to open CSV file %s: %w", writeHistoryBatchEarliestStartOp, earliestStartFile, err)
-					}
-					defer updateReader.Close()
-					log.Notice(fmt.Sprintf("[%s] Executing UpdateForEarliestStartHistory for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
-					updateRows, err := conn.UpdateForEarliestStartHistory(ctx, in.SchemaName, in.Table, updateReader, csvColumns, constants.FivetranStart)
-					if err != nil {
-						return fmt.Errorf("[%s] UpdateForEarliestStartHistory failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
-					}
-
-					totalRows := deleteRows + updateRows
 					if totalRows == 0 {
 						logEmptyCSV(&emptyCSVWarnParams{
 							operation:  writeHistoryBatchEarliestStartOp,
@@ -508,7 +492,7 @@ func (s *Server) processEarliestStartFilesForHistoryBatch(
 							fileName:   earliestStartFile,
 						})
 					} else {
-						log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total (%d deleted, %d updated)", writeHistoryBatchEarliestStartOp, earliestStartFile, deleteRows, deleteRows, updateRows))
+						log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total", writeHistoryBatchEarliestStartOp, earliestStartFile, totalRows))
 					}
 					return nil
 				}(); err != nil {
@@ -717,7 +701,7 @@ func (s *Server) processDeleteFiles(
 						return fmt.Errorf("[%s] Failed to make CSV columns for file %s: %w", writeBatchDeleteOp, deleteFile, err)
 					}
 					log.Notice(fmt.Sprintf("[%s] Executing HardDelete for %s.%s", writeBatchDeleteOp, in.SchemaName, in.Table.Name))
-					totalRows, err := conn.HardDelete(ctx, in.SchemaName, in.Table, reader, csvColumns)
+					totalRows, err := conn.HardDelete(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
 					if err != nil {
 						return fmt.Errorf("[%s] HardDelete failed for %s.%s: %w", writeBatchDeleteOp, in.SchemaName, in.Table.Name, err)
 					}
@@ -770,10 +754,10 @@ func (s *Server) processDeleteFilesForHistoryBatch(
 					if err != nil {
 						return fmt.Errorf("[%s] Failed to make CSV columns for file %s: %w", writeHistoryBatchDeleteOp, deleteFile, err)
 					}
-					log.Notice(fmt.Sprintf("[%s] Executing UpdateForEarliestStartHistory for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
-					totalRows, err := conn.UpdateForEarliestStartHistory(ctx, in.SchemaName, in.Table, reader, csvColumns, constants.FivetranEnd)
+					log.Notice(fmt.Sprintf("[%s] Executing CloseDeletedHistoryRows for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
+					totalRows, err := conn.CloseDeletedHistoryRows(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
 					if err != nil {
-						return fmt.Errorf("[%s] UpdateForEarliestStartHistory failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
+						return fmt.Errorf("[%s] CloseDeletedHistoryRows failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
 					}
 					if totalRows == 0 {
 						logEmptyCSV(&emptyCSVWarnParams{
