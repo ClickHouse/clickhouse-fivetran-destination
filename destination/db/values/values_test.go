@@ -133,7 +133,7 @@ func TestParseValue(t *testing.T) {
 	// Float32/64 (always parsed as float64)
 	val, err = Parse("test", pb.DataType_FLOAT, "100.5")
 	assert.NoError(t, err)
-	assert.Equal(t, float64(100.5), val)
+	assert.Equal(t, float32(100.5), val)
 
 	_, err = Parse("test", pb.DataType_FLOAT, "x")
 	assert.ErrorContains(t, err, "can't parse value x as float32 for column test")

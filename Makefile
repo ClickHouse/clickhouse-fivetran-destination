@@ -35,17 +35,19 @@ ifneq ($(strip $(GITHUB_TOKEN)),)
     GITHUB_AUTH = -H "Authorization: Bearer $(GITHUB_TOKEN)"
 endif
 
+# Recreates proto/ from scratch so stray committed files show up as drift in CI.
 prepare-fivetran-sdk:
+	rm -rf proto
 	mkdir -p proto
-	curl -fL --retry 3 $(GITHUB_AUTH) -o proto/common.proto          "$(FIVETRAN_SDK_URL)/common.proto"
-	curl -fL --retry 3 $(GITHUB_AUTH) -o proto/destination_sdk.proto "$(FIVETRAN_SDK_URL)/destination_sdk.proto"
+	curl -fL --retry 6 $(GITHUB_AUTH) -o proto/common.proto          "$(FIVETRAN_SDK_URL)/common.proto"
+	curl -fL --retry 6 $(GITHUB_AUTH) -o proto/destination_sdk.proto "$(FIVETRAN_SDK_URL)/destination_sdk.proto"
 
 # Installs a pinned protoc version into .protoc/ so builds do not depend on
 # whatever protoc happens to be on PATH.
 install-protoc:
 	rm -rf .protoc
 	mkdir -p .protoc
-	curl -fL --retry 3 -o .protoc/protoc.zip \
+	curl -fL --retry 6 -o .protoc/protoc.zip \
 		"https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_VERSION)/protoc-$(PROTOC_VERSION)-$(PROTOC_OS)-$(PROTOC_ARCH).zip"
 	unzip -o .protoc/protoc.zip -d .protoc
 	rm .protoc/protoc.zip
@@ -71,7 +73,7 @@ pull-sdk-tester:
 	docker pull $(SDK_TESTER_IMAGE)
 
 sdk-test:
-	docker run --mount type=bind,source=$$PWD/sdk_tests,target=/data \
+	docker run --rm --mount type=bind,source=$$PWD/sdk_tests,target=/data \
 		-a STDIN -a STDOUT -a STDERR \
 		-e WORKING_DIR=$$PWD/sdk_tests \
 		-e GRPC_HOSTNAME=$(GRPC_HOSTNAME) \
@@ -94,7 +96,7 @@ test-with-coverage:
 	TEST_ARGS="-coverpkg=fivetran.com/fivetran_sdk/destination/... -coverprofile cover.out" make test
 	go tool cover -func=cover.out
 
-# Compile only — assumes protos are already generated and tools installed.
+# Compile only, using the committed protos.
 build-server:
 	rm -rf ./bin
 	go build -o ./bin/server ./destination

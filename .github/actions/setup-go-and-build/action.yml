@@ -1,18 +1,13 @@
 name: 'Setup Go & Build'
 description: 'Install Go and run the self-contained make build (protos, protoc, codegen, binary)'
 
-inputs:
-  go-version:
-    description: 'Go version to install'
-    required: true
-
 runs:
   using: 'composite'
   steps:
-    - name: Install Go ${{ inputs.go-version }}
+    - name: Install Go
       uses: actions/setup-go@v6
       with:
-        go-version: ${{ inputs.go-version }}
+        go-version-file: go.mod
 
     # The self-contained `make build` follows the Fivetran binary build requirements:
     # https://github.com/fivetran/fivetran_partner_sdk/blob/main/development-guide/binary-build-requirements.md
@@ -21,6 +16,15 @@ runs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
       run: make build
+
+    - name: Check committed protos are up to date
+      shell: bash
+      run: |
+        if [ -n "$(git status --porcelain proto)" ]; then
+          git status --porcelain proto
+          echo "::error::proto/ differs from 'make build' output. Run 'make build' and commit proto/."
+          exit 1
+        fi
 
     - name: Go mod tidy
       shell: bash

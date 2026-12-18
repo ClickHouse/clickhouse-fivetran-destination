@@ -91,7 +91,7 @@ func TestCheckScanTypes(t *testing.T) {
 		"json": {Name: "json", Type: pb.DataType_JSON, PrimaryKey: true},
 		"bin":  {Name: "bin", Type: pb.DataType_BINARY, PrimaryKey: true},
 
-		"_fivetran_id":      {Name: "_fivetran_id", Type: pb.DataType_STRING, PrimaryKey: false},
+		"_fivetran_id":      {Name: "_fivetran_id", Type: pb.DataType_STRING, PrimaryKey: true},
 		"_fivetran_deleted": {Name: "_fivetran_deleted", Type: pb.DataType_BOOLEAN, PrimaryKey: false},
 		"_fivetran_synced":  {Name: "_fivetran_synced", Type: pb.DataType_NAIVE_DATETIME, PrimaryKey: false},
 	}

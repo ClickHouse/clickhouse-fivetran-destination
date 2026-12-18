@@ -90,6 +90,41 @@ func TestGetCSVRowMappingKeyArbitraryUTCPrecision(t *testing.T) {
 	}
 }
 
+// A number can be written in several ways in a CSV, and it should still match the row that is stored in ClickHouse.
+func TestCSVAndDatabaseRowMappingKeysMatchForNumbers(t *testing.T) {
+	f32, f64 := float32(2.2), float64(1)
+	dec := decimal.RequireFromString("12.3")
+	args := []struct {
+		colType  pb.DataType
+		csvValue string
+		dbValue  any
+		key      string
+	}{
+		{pb.DataType_FLOAT, "2.2", &f32, "pk:2.2"},
+		{pb.DataType_FLOAT, "2.20", &f32, "pk:2.2"},
+		{pb.DataType_DOUBLE, "1", &f64, "pk:1"},
+		{pb.DataType_DOUBLE, "1.0", &f64, "pk:1"},
+		{pb.DataType_DOUBLE, "1e0", &f64, "pk:1"},
+		{pb.DataType_DECIMAL, "12.3", &dec, "pk:12.3"},
+		{pb.DataType_DECIMAL, "12.30", &dec, "pk:12.3"},
+	}
+	for _, arg := range args {
+		col := &types.CSVColumn{Name: "pk", Type: arg.colType}
+		csvColumns := &types.CSVColumns{All: []*types.CSVColumn{col}, PrimaryKeys: []*types.CSVColumn{col}}
+		csvKey, err := GetCSVRowMappingKey([]string{arg.csvValue}, csvColumns, false)
+		assert.NoError(t, err)
+		dbKey, err := GetDatabaseRowMappingKey([]any{arg.dbValue}, csvColumns)
+		assert.NoError(t, err)
+		assert.Equal(t, arg.key, csvKey, "CSV key for %s value %s", arg.colType.String(), arg.csvValue)
+		assert.Equal(t, arg.key, dbKey, "Database key for %s value %s", arg.colType.String(), arg.csvValue)
+	}
+
+	col := &types.CSVColumn{Name: "pk", Type: pb.DataType_DOUBLE}
+	csvColumns := &types.CSVColumns{All: []*types.CSVColumn{col}, PrimaryKeys: []*types.CSVColumn{col}}
+	_, err := GetCSVRowMappingKey([]string{"foo"}, csvColumns, false)
+	assert.ErrorContains(t, err, "can't parse value foo as float64 for column pk")
+}
+
 func TestToInsertRowValidation(t *testing.T) {
 	_, err := ToInsertRow(nil, nil, "")
 	assert.ErrorContains(t, err, "nullStr can't be empty")
@@ -151,7 +186,7 @@ func TestToInsertRow(t *testing.T) {
 	}, csvCols, "my-null-str")
 	assert.NoError(t, err)
 	assert.Equal(t, []any{
-		false, int16(42), int32(43), int64(44), float64(100.5), float64(200.55), decimal.NewFromFloat32(47.47),
+		false, int16(42), int32(43), int64(44), float32(100.5), float64(200.55), decimal.NewFromFloat32(47.47),
 		time.Date(2022, 3, 5, 4, 45, 12, 123456789, time.UTC),
 		time.Date(2022, 3, 5, 4, 45, 12, 123456000, time.UTC),
 		time.Date(2022, 3, 5, 4, 45, 12, 123000000, time.UTC),
@@ -173,7 +208,7 @@ func TestToInsertRow(t *testing.T) {
 	}, csvCols, "my-null-str")
 	assert.NoError(t, err)
 	assert.Equal(t, []any{
-		true, int16(32767), int32(2147483647), int64(9223372036854775807), float64(-100.5), float64(-200.55), decimal.NewFromFloat32(-100.55),
+		true, int16(32767), int32(2147483647), int64(9223372036854775807), float32(-100.5), float64(-200.55), decimal.NewFromFloat32(-100.55),
 		time.Date(2023, 5, 6, 2, 12, 15, 23456789, time.UTC),
 		time.Date(2023, 5, 6, 2, 12, 15, 23456000, time.UTC),
 		time.Date(2023, 5, 6, 2, 12, 15, 23000000, time.UTC),

@@ -1,0 +1,55 @@
+{
+  "create_table": {
+    "long_fivetran_id": {
+      "columns": {
+        "_fivetran_id": "LONG",
+        "s": "STRING"
+      },
+      "primary_key": [
+        "_fivetran_id"
+      ]
+    }
+  },
+  "describe_table": [
+    "long_fivetran_id"
+  ],
+  "ops": [
+    {
+      "upsert": {
+        "long_fivetran_id": [
+          {
+            "_fivetran_id": 1,
+            "s": "foo"
+          },
+          {
+            "_fivetran_id": 2,
+            "s": "bar"
+          },
+          {
+            "_fivetran_id": 9007199254740993,
+            "s": "qaz"
+          }
+        ]
+      }
+    },
+    {
+      "update": {
+        "long_fivetran_id": [
+          {
+            "_fivetran_id": 2,
+            "s": "updated"
+          }
+        ]
+      }
+    },
+    {
+      "delete": {
+        "long_fivetran_id": [
+          {
+            "_fivetran_id": 1
+          }
+        ]
+      }
+    }
+  ]
+}

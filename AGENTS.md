@@ -4,7 +4,7 @@
 
 ClickHouse destination connector for the Fivetran data movement platform. It implements a gRPC server based on the [Fivetran Partner SDK](https://github.com/fivetran/fivetran_sdk) that receives data from Fivetran and writes it to ClickHouse Cloud.
 
-**Tech stack:** Go 1.22+, gRPC (protobuf), ClickHouse (SharedReplacingMergeTree), Docker, Make.
+**Tech stack:** Go (version per [go.mod](./go.mod)), gRPC (protobuf), ClickHouse (SharedReplacingMergeTree), Docker, Make.
 
 See [README.md](./README.md) for documentation links and [CONTRIBUTING.md](./CONTRIBUTING.md) for full development setup, testing, and build instructions.
 
@@ -72,7 +72,7 @@ All tests run with `make test`. Integration and e2e tests need ClickHouse runnin
 
 ## Gotchas
 
-- Never edit files in `proto/` — they are generated. Run `make generate-proto` instead.
+- Never edit files in `proto/` by hand - they are generated and committed. See "Building" in [CONTRIBUTING.md](./CONTRIBUTING.md) for how to regenerate them.
 - Tests require `127.0.0.1 clickhouse` in `/etc/hosts` (see [CONTRIBUTING.md](./CONTRIBUTING.md)).
 - Integration and e2e tests require ClickHouse running via `docker compose up -d`. Sometimes the container may be already running, so you can check with `docker ps` and skip the step if you are sure it is running.
 - `sdk_tests/configuration.json` is gitignored. It is auto-created from `sdk_tests/default_configuration.json` when running `make test`.
