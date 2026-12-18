@@ -858,7 +858,8 @@ type StagingTable struct {
 
 // NewStagingTable names the staging table <table>_fivetran_tmp_<operation>_<unix millis>. ClickHouse 26.3
 // accepts table names of at most 213 bytes minus the database name, so a longer result is cut: it keeps a
-// prefix of the table name and a hash of the full name, which keeps distinct tables apart.
+// prefix of the table name and a hash of the full name, which keeps distinct tables apart. It fails when the
+// schema name is so long that not even the hash alone fits.
 func NewStagingTable(schemaName string, tableName string, operation string, columns []*types.CSVColumn, orderBy []string) (*StagingTable, error) {
 	suffix := fmt.Sprintf("_fivetran_tmp_%s_%d", operation, time.Now().UnixMilli())
 	base := tableName
@@ -875,6 +876,10 @@ func NewStagingTable(schemaName string, tableName string, operation string, colu
 		if prefix != "" {
 			base = prefix + "_" + hash
 		}
+	}
+	if len(schemaName)+len(base)+len(suffix) > maxTableNameLength {
+		return nil, fmt.Errorf("schema name %s (%d bytes) leaves no room for the staging table of %s: schema and table name together are limited to %d bytes and the staging table name needs %d",
+			schemaName, len(schemaName), tableName, maxTableNameLength, len(base)+len(suffix))
 	}
 	staging := &StagingTable{Name: base + suffix, schema: schemaName, targetTable: tableName, columns: columns, orderBy: orderBy}
 	if _, err := staging.qualifiedName(); err != nil {

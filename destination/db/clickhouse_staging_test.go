@@ -37,7 +37,21 @@ func TestNewStagingTableName(t *testing.T) {
 
 	// a longer schema name shortens the staging name accordingly; a schema near the limit leaves only the hash
 	assert.LessOrEqual(t, len(stagingName(t, strings.Repeat("s", 60), long, "delete")), maxTableNameLength-60)
-	assert.Regexp(t, `^[0-9a-f]{8}_fivetran_tmp_delete_\d{13}$`, stagingName(t, strings.Repeat("s", 200), long, "delete"))
+	hashOnly := stagingName(t, strings.Repeat("s", 171), long, "delete")
+	assert.Regexp(t, `^[0-9a-f]{8}_fivetran_tmp_delete_\d{13}$`, hashOnly)
+	assert.Equal(t, maxTableNameLength, 171+len(hashOnly))
+
+	// a schema that leaves no room even for the hash is rejected instead of failing at CREATE TABLE
+	for _, tc := range []struct {
+		schemaLength int
+		operation    string
+	}{
+		{175, "delete"},
+		{180, "earliest_start"},
+	} {
+		_, err := NewStagingTable(strings.Repeat("s", tc.schemaLength), "users", tc.operation, nil, nil)
+		assert.ErrorContains(t, err, "leaves no room for the staging table")
+	}
 
 	// a multi-byte character straddling the cut is dropped rather than split
 	unicode := strings.Repeat("é", 120)
