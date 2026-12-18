@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -893,11 +891,7 @@ func clickHouseClientArgs(conf *config.Config, query string) []string {
 func runQuery(t *testing.T, query string) string {
 	t.Logf("Running ClickHouse query: %s", query)
 
-	conf := readConfig(t)
-	if !conf.Local {
-		return runQueryOverHTTPS(t, conf, query)
-	}
-	command := exec.CommandContext(t.Context(), "docker", clickHouseClientArgs(conf, query)...)
+	command := exec.CommandContext(t.Context(), "docker", clickHouseClientArgs(readConfig(t), query)...)
 	out, err := command.Output()
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
@@ -906,22 +900,6 @@ func runQuery(t *testing.T, query string) string {
 	}
 	require.NoError(t, err)
 	return string(out)
-}
-
-// runQueryOverHTTPS is used against ClickHouse Cloud, where there is no local clickhouse-client container.
-// The HTTPS interface returns the same FORMAT CSV text as clickhouse-client.
-func runQueryOverHTTPS(t *testing.T, conf *config.Config, query string) string {
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("https://%s:8443/", conf.Host), strings.NewReader(query))
-	require.NoError(t, err)
-	req.Header.Set("X-ClickHouse-User", conf.Username)
-	req.Header.Set("X-ClickHouse-Key", conf.Password)
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close() //nolint:errcheck
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode, "query failed: %s", string(body))
-	return string(body)
 }
 
 func isPortReady(t *testing.T, port uint) (isOpen bool) {
