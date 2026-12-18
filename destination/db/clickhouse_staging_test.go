@@ -6,15 +6,17 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"fivetran.com/fivetran_sdk/destination/common/constants"
+	"fivetran.com/fivetran_sdk/destination/common/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func stagingName(t *testing.T, schema, table, operation string) string {
 	t.Helper()
-	staging, err := NewStagingTable(schema, table, operation, nil, nil)
+	staging, err := newStagingTable(schema, table, operation, nil, nil)
 	require.NoError(t, err)
-	return staging.Name
+	return staging.name
 }
 
 func TestNewStagingTableName(t *testing.T) {
@@ -49,7 +51,7 @@ func TestNewStagingTableName(t *testing.T) {
 		{175, "delete"},
 		{180, "earliest_start"},
 	} {
-		_, err := NewStagingTable(strings.Repeat("s", tc.schemaLength), "users", tc.operation, nil, nil)
+		_, err := newStagingTable(strings.Repeat("s", tc.schemaLength), "users", tc.operation, nil, nil)
 		assert.ErrorContains(t, err, "leaves no room for the staging table")
 	}
 
@@ -59,4 +61,13 @@ func TestNewStagingTableName(t *testing.T) {
 	unicodeName := stagingName(t, schema, unicode, "delete")
 	assert.True(t, utf8.ValidString(unicodeName))
 	assert.LessOrEqual(t, len(unicodeName), limit)
+}
+
+func TestHistoryKeys(t *testing.T) {
+	id := &types.CSVColumn{Name: "id"}
+	name := &types.CSVColumn{Name: "name"}
+	start := &types.CSVColumn{Name: constants.FivetranStart}
+	csvColumns := &types.CSVColumns{PrimaryKeys: []*types.CSVColumn{id, start, name}}
+	assert.Equal(t, []*types.CSVColumn{id, name}, historyKeys(csvColumns))
+	assert.Len(t, csvColumns.PrimaryKeys, 3, "the file's primary keys are left untouched")
 }

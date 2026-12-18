@@ -33,33 +33,33 @@ func TestDropStagingTable(t *testing.T) {
 	defer conn.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", qualifiedTarget)) //nolint:errcheck
 	require.NoError(t, conn.Exec(ctx, fmt.Sprintf("INSERT INTO %s SELECT number FROM numbers(1000)", qualifiedTarget)))
 
-	newStaging := func(t *testing.T) (*StagingTable, sql.QualifiedTableName) {
+	newStaging := func(t *testing.T) (*stagingTable, sql.QualifiedTableName) {
 		t.Helper()
 		time.Sleep(2 * time.Millisecond) // the name carries the current millisecond
-		staging, err := NewStagingTable(schema, target, "delete", nil, []string{"id"})
+		staging, err := newStagingTable(schema, target, "delete", nil, []string{"id"})
 		require.NoError(t, err)
-		qualifiedStaging, err := staging.qualifiedName()
+		_, qualifiedStaging, err := staging.qualifiedNames()
 		require.NoError(t, err)
 		require.NoError(t, conn.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id Int64) ENGINE = MergeTree ORDER BY id", qualifiedStaging)))
 		require.NoError(t, conn.Exec(ctx, fmt.Sprintf("INSERT INTO %s SELECT number FROM numbers(25)", qualifiedStaging)))
 		return staging, qualifiedStaging
 	}
-	exists := func(t *testing.T, staging *StagingTable) bool {
+	exists := func(t *testing.T, staging *stagingTable) bool {
 		t.Helper()
-		found, err := conn.CheckTableExists(ctx, schema, staging.Name)
+		found, err := conn.CheckTableExists(ctx, schema, staging.name)
 		require.NoError(t, err)
 		return found
 	}
 
 	t.Run("no failed mutation", func(t *testing.T) {
 		staging, _ := newStaging(t)
-		conn.DropStagingTable(ctx, staging, false)
+		conn.dropStagingTable(ctx, staging, false)
 		require.False(t, exists(t, staging))
 	})
 
 	t.Run("failed mutation with nothing running", func(t *testing.T) {
 		staging, _ := newStaging(t)
-		conn.DropStagingTable(ctx, staging, true)
+		conn.dropStagingTable(ctx, staging, true)
 		require.False(t, exists(t, staging))
 	})
 
@@ -67,9 +67,9 @@ func TestDropStagingTable(t *testing.T) {
 		staging, qualifiedStaging := newStaging(t)
 		// slowed down so the delete outlives the cancelled request
 		statement := strings.Replace(
-			sql.GetHardDeleteStatement(qualifiedTarget, qualifiedStaging, staging.OrderBy()),
+			sql.GetHardDeleteStatement(qualifiedTarget, qualifiedStaging, staging.orderBy),
 			" SETTINGS select_sequential_consistency = 1)", " WHERE sleepEachRow(0.1) = 0 SETTINGS select_sequential_consistency = 1)", 1)
-		inUseQuery := sql.GetStagingTableInUseQuery(schema, target, staging.Name, true)
+		inUseQuery := sql.GetStagingTableInUseQuery(schema, target, staging.name, true)
 		requestCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		done := make(chan error, 1)
@@ -81,14 +81,14 @@ func TestDropStagingTable(t *testing.T) {
 		cancel()
 		require.ErrorIs(t, <-done, context.Canceled)
 
-		conn.DropStagingTable(requestCtx, staging, true)
+		conn.dropStagingTable(requestCtx, staging, true)
 		require.True(t, exists(t, staging), "dropped while the delete was still running")
 
 		// the mutation alone, once its statement left system.processes, still counts as a user
 		var mutationSeen bool
 		require.Eventually(t, func() bool {
 			var processes, mutations uint64
-			name := values.QuoteAndEscapeString(staging.Name)
+			name := values.QuoteAndEscapeString(staging.name)
 			require.NoError(t, conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM system.processes WHERE position(query, %s) > 0 AND position(query, 'system.processes') = 0", name)).Scan(&processes))
 			require.NoError(t, conn.QueryRow(ctx, fmt.Sprintf("SELECT count() FROM system.mutations WHERE position(command, %s) > 0", name)).Scan(&mutations))
 			mutationSeen = mutationSeen || mutations > 0
@@ -97,7 +97,7 @@ func TestDropStagingTable(t *testing.T) {
 		require.True(t, mutationSeen, "the mutation command does not contain the staging table name")
 
 		require.Eventually(t, func() bool {
-			conn.DropStagingTable(requestCtx, staging, true)
+			conn.dropStagingTable(requestCtx, staging, true)
 			return !exists(t, staging)
 		}, 30*time.Second, 200*time.Millisecond, "not dropped after the delete finished")
 		var left uint64

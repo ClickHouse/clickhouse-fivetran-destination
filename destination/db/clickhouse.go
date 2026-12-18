@@ -2,9 +2,7 @@ package db
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"iter"
@@ -13,11 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"fivetran.com/fivetran_sdk/destination/common"
 	"fivetran.com/fivetran_sdk/destination/common/benchmark"
-	"fivetran.com/fivetran_sdk/destination/common/constants"
 	csvfile "fivetran.com/fivetran_sdk/destination/common/csv"
 	"fivetran.com/fivetran_sdk/destination/common/fivetran"
 	"fivetran.com/fivetran_sdk/destination/common/flags"
@@ -844,282 +840,6 @@ func (conn *ClickHouseConnection) UpdateBatch(
 	}, string(insertBatchUpdate))
 }
 
-// StagingTable is a helper table holding one chunk (up to staging_batch_size rows) of a batch file.
-// Created by stageChunk, consumed by the operation's statements (e.g. DeleteOverlappingHistory,
-// CloseActiveHistoryRows), removed by DropStagingTable.
-type StagingTable struct {
-	Name        string
-	Rows        int                // rows copied from the file
-	schema      string             // shared with the destination table
-	targetTable string             // destination table the staged rows are applied to
-	columns     []*types.CSVColumn // staging table columns, in order
-	orderBy     []string           // also the join columns against the destination table
-}
-
-// NewStagingTable names the staging table <table>_fivetran_tmp_<operation>_<unix millis>. ClickHouse 26.3
-// accepts table names of at most 213 bytes minus the database name, so a longer result is cut: it keeps a
-// prefix of the table name and a hash of the full name, which keeps distinct tables apart. It fails when the
-// schema name is so long that not even the hash alone fits.
-func NewStagingTable(schemaName string, tableName string, operation string, columns []*types.CSVColumn, orderBy []string) (*StagingTable, error) {
-	suffix := fmt.Sprintf("_fivetran_tmp_%s_%d", operation, time.Now().UnixMilli())
-	base := tableName
-	stagingTableNameLength := len(schemaName) + len(base) + len(suffix)
-	if stagingTableNameLength > maxTableNameLength {
-		sum := sha256.Sum256([]byte(tableName))
-		hash := hex.EncodeToString(sum[:4])
-		excess := stagingTableNameLength - maxTableNameLength + len(hash) + 1
-		prefix := base[:max(len(base)-excess, 0)]
-		for !utf8.ValidString(prefix) {
-			prefix = prefix[:len(prefix)-1]
-		}
-		base = hash
-		if prefix != "" {
-			base = prefix + "_" + hash
-		}
-	}
-	if len(schemaName)+len(base)+len(suffix) > maxTableNameLength {
-		return nil, fmt.Errorf("schema name %s (%d bytes) leaves no room for the staging table of %s: schema and table name together are limited to %d bytes and the staging table name needs %d",
-			schemaName, len(schemaName), tableName, maxTableNameLength, len(base)+len(suffix))
-	}
-	staging := &StagingTable{Name: base + suffix, schema: schemaName, targetTable: tableName, columns: columns, orderBy: orderBy}
-	if _, err := staging.qualifiedName(); err != nil {
-		return nil, err
-	}
-	return staging, nil
-}
-
-const maxTableNameLength = 213
-
-func (s *StagingTable) qualifiedName() (sql.QualifiedTableName, error) {
-	return sql.GetQualifiedTableName(s.schema, s.Name)
-}
-
-// OrderBy are the key column names
-func (s *StagingTable) OrderBy() []string {
-	return s.orderBy
-}
-
-// stageChunk copies the next staging_batch_size rows of reader into a new <table>_fivetran_tmp_<operation>_<unix millis>
-// table made of columns, or returns nil when the reader is exhausted. On failure the staging table is
-// dropped before returning; on success the caller owns it.
-func (conn *ClickHouseConnection) stageChunk(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	driverColumns *types.DriverColumns,
-	operation string,
-	columns []*types.CSVColumn,
-	orderBy []string,
-) (*StagingTable, error) {
-	return benchmark.RunAndNoticeWithData(func() (*StagingTable, error) {
-		staging, err := NewStagingTable(schemaName, table.Name, operation, columns, orderBy)
-		if err != nil {
-			return nil, err
-		}
-		qualifiedStagingTableName, err := staging.qualifiedName()
-		if err != nil {
-			return nil, err
-		}
-		limit := int(*flags.StagingBatchSize)
-		for staging.Rows < limit {
-			batch, err := reader.ReadBatch(min(*flags.WriteBatchSize, uint(limit-staging.Rows)))
-			if err == nil && batch == nil {
-				break
-			}
-			if err == nil && staging.Rows == 0 {
-				createStmt := sql.GetCreateStagingTableStatement(qualifiedStagingTableName, staging.columns, staging.orderBy, driverColumns)
-				if err = conn.ExecStatement(ctx, createStmt, stagingCreate, false); err != nil {
-					return nil, err
-				}
-			}
-			if err == nil {
-				staging.Rows += len(batch)
-				log.Notice(fmt.Sprintf("[%s] Read batch of %d rows (total so far: %d)", stagingChunk, len(batch), staging.Rows))
-				toRow := func(csvRow []string) ([]any, error) { return ToStagingRow(csvRow, staging.columns) }
-				err = conn.InsertBatch(ctx, qualifiedStagingTableName, mapErr(slices.Values(batch), toRow), string(stagingInsert))
-			}
-			if err != nil {
-				conn.DropStagingTable(ctx, staging, false)
-				return nil, err
-			}
-		}
-		if staging.Rows == 0 {
-			return nil, nil
-		}
-		return staging, nil
-	}, string(stagingChunk))
-}
-
-// DropStagingTable drops the staging table of a finished chunk, even if ctx is already cancelled.
-// mutationFailed tells that a mutation reading from it returned an error. That mutation may still be running
-// on the server (a cancelled request does not stop it) and gets stuck if it loses its staging table. So the
-// table is then only dropped when nothing uses it, checked once; otherwise it is kept.
-// A leftover helper table is clutter, not a data issue, so failures are only logged.
-func (conn *ClickHouseConnection) DropStagingTable(ctx context.Context, staging *StagingTable, mutationFailed bool) {
-	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-	defer cancel()
-	if mutationFailed {
-		query := sql.GetStagingTableInUseQuery(staging.schema, staging.targetTable, staging.Name, conn.isLocal)
-		inUse, err := conn.ExecBoolQuery(dropCtx, query, stagingInUse, false)
-		if err != nil {
-			log.Warn(fmt.Sprintf("[%s] Keeping staging table %s.%s: could not check whether a mutation still reads from it: %v. Drop it once no unfinished mutation in system.mutations references it", stagingChunk, staging.schema, staging.Name, err))
-			return
-		}
-		if inUse {
-			log.Warn(fmt.Sprintf("[%s] Keeping staging table %s.%s: a mutation or statement still reads from it. Drop it once no unfinished mutation in system.mutations references it", stagingChunk, staging.schema, staging.Name))
-			return
-		}
-	}
-	qualifiedStagingTableName, err := staging.qualifiedName()
-	if err == nil {
-		err = conn.DropTable(dropCtx, qualifiedStagingTableName)
-	}
-	if err != nil {
-		log.Warn(fmt.Sprintf("[%s] Failed to drop staging table %s.%s: %v", stagingChunk, staging.schema, staging.Name, err))
-	}
-}
-
-// StageDeleteChunk stages the next chunk of a delete file: the primary keys, which are also the ORDER BY.
-func (conn *ClickHouseConnection) StageDeleteChunk(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	csvColumns *types.CSVColumns,
-	driverColumns *types.DriverColumns,
-) (*StagingTable, error) {
-	if len(csvColumns.PrimaryKeys) == 0 {
-		return nil, fmt.Errorf("[%s] %s.%s: expected at least one primary key", stagingChunk, schemaName, table.Name)
-	}
-	orderBy := make([]string, 0, len(csvColumns.PrimaryKeys))
-	for _, col := range csvColumns.PrimaryKeys {
-		orderBy = append(orderBy, col.Name)
-	}
-	return conn.stageChunk(ctx, schemaName, table, reader, driverColumns, "delete", csvColumns.PrimaryKeys, orderBy)
-}
-
-// HardDelete runs sql.GetHardDeleteStatement against the staged keys.
-func (conn *ClickHouseConnection) HardDelete(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	staging *StagingTable,
-) error {
-	qualifiedTableName, err := sql.GetQualifiedTableName(schemaName, table.Name)
-	if err != nil {
-		return err
-	}
-	qualifiedStagingTableName, err := staging.qualifiedName()
-	if err != nil {
-		return err
-	}
-	statement := sql.GetHardDeleteStatement(qualifiedTableName, qualifiedStagingTableName, staging.OrderBy())
-	return conn.execMutation(ctx, statement, schemaName, table.Name, hardDelete)
-}
-
-// StageEarliestStartChunk stages the next chunk of an earliest-start file: the history keys, then _fivetran_start.
-func (conn *ClickHouseConnection) StageEarliestStartChunk(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	csvColumns *types.CSVColumns,
-	driverColumns *types.DriverColumns,
-) (*StagingTable, error) {
-	return conn.stageHistoryChunk(ctx, schemaName, table, reader, csvColumns, driverColumns, "earliest_start", constants.FivetranStart)
-}
-
-// StageHistoryDeleteChunk stages the next chunk of a history-mode delete file: the history keys, then _fivetran_end.
-func (conn *ClickHouseConnection) StageHistoryDeleteChunk(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	csvColumns *types.CSVColumns,
-	driverColumns *types.DriverColumns,
-) (*StagingTable, error) {
-	return conn.stageHistoryChunk(ctx, schemaName, table, reader, csvColumns, driverColumns, "delete", constants.FivetranEnd)
-}
-
-// stageHistoryChunk stages the primary keys without _fivetran_start, which are also the ORDER BY, followed by
-// valueColumn. See stageChunk.
-func (conn *ClickHouseConnection) stageHistoryChunk(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	reader *csvfile.CSVFileReader,
-	csvColumns *types.CSVColumns,
-	driverColumns *types.DriverColumns,
-	operation string,
-	valueColumn string,
-) (*StagingTable, error) {
-	var columns []*types.CSVColumn
-	var orderBy []string
-	// _fivetran_start is a version boundary, never a key to match on; see sql.GetDeleteOverlappingHistoryStatement
-	for _, col := range csvColumns.PrimaryKeys {
-		if col.Name != constants.FivetranStart {
-			columns = append(columns, col)
-			orderBy = append(orderBy, col.Name)
-		}
-	}
-	if len(orderBy) == 0 {
-		return nil, fmt.Errorf("[%s] %s.%s: expected at least one primary key besides %s", stagingChunk, schemaName, table.Name, constants.FivetranStart)
-	}
-	value, err := csvColumns.FindColumn(valueColumn)
-	if err != nil {
-		return nil, err
-	}
-	return conn.stageChunk(ctx, schemaName, table, reader, driverColumns, operation, append(columns, value), orderBy)
-}
-
-// DeleteOverlappingHistory runs sql.GetDeleteOverlappingHistoryStatement against the staged file.
-func (conn *ClickHouseConnection) DeleteOverlappingHistory(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	staging *StagingTable,
-) error {
-	qualifiedTableName, err := sql.GetQualifiedTableName(schemaName, table.Name)
-	if err != nil {
-		return err
-	}
-	qualifiedStagingTableName, err := staging.qualifiedName()
-	if err != nil {
-		return err
-	}
-	statement := sql.GetDeleteOverlappingHistoryStatement(qualifiedTableName, qualifiedStagingTableName, staging.OrderBy())
-	return conn.execMutation(ctx, statement, schemaName, table.Name, earliestStartDelete)
-}
-
-// CloseActiveHistoryRows runs sql.GetCloseActiveHistoryRowsStatement against the staged file.
-func (conn *ClickHouseConnection) CloseActiveHistoryRows(
-	ctx context.Context,
-	schemaName string,
-	table *pb.Table,
-	staging *StagingTable,
-	driverColumns *types.DriverColumns,
-	endColumn string,
-) error {
-	qualifiedTableName, err := sql.GetQualifiedTableName(schemaName, table.Name)
-	if err != nil {
-		return err
-	}
-	qualifiedStagingTableName, err := staging.qualifiedName()
-	if err != nil {
-		return err
-	}
-	columnNames := make([]string, 0, len(driverColumns.Columns))
-	for _, col := range driverColumns.Columns {
-		columnNames = append(columnNames, col.Name)
-	}
-	statement, err := sql.GetCloseActiveHistoryRowsStatement(qualifiedTableName, qualifiedStagingTableName, columnNames, staging.OrderBy(), endColumn)
-	if err != nil {
-		return err
-	}
-	return conn.ExecStatement(ctx, statement, historyCloseActive, true)
-}
-
 // WaitAllNodesAvailable
 // Before alter/mutation_sync=3 were introduced, we used to check and wait for all replicas to be active, in order to avoid errors like: using the query generated by sql.GetAllReplicasActiveQuery, and retrying it until all the replicas are active,
 //
@@ -1165,10 +885,8 @@ func (conn *ClickHouseConnection) WaitAllNodesAvailable(
 // we will still get the error code 341, which indicates that the mutations will still be completed asynchronously;
 // wait until all the nodes are available again, and all mutations are completed before sending the response.
 //
-// The same applies to a retry rejected because the first attempt still runs (code 216). Only errors that prove
-// the server accepted the statement trigger the wait, see isMutationAcceptedErr: after any other error, no
-// unfinished mutation does not mean the statement ran. The wait stops with an error when ctx ends or after
-// max-async-mutations-check-retries.
+// Only errors proving the server accepted the statement trigger the wait, see isMutationAcceptedErr.
+// The wait stops with an error when ctx ends or after max-async-mutations-check-retries.
 func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	ctx context.Context,
 	mutationError error,
@@ -1339,7 +1057,8 @@ func hasDecimalPrefix(colType string) bool {
 // isMutationAcceptedErr tells whether err is a server reply proving the statement was accepted although the
 // client got an error: code 341 (mutation not finished because replicas are inactive) or code 216 (a retry
 // that reused the query id was rejected because the first attempt is still running). Timeouts and ended
-// contexts are left out on purpose: they look the same whether or not the statement reached the server.
+// contexts are left out on purpose: they look the same whether or not the statement reached the server, so
+// finding no unfinished mutation afterwards would not mean the statement ran.
 func isMutationAcceptedErr(err error) bool {
 	var exception *clickhouse.Exception
 	return errors.As(err, &exception) && (exception.Code == 341 || exception.Code == 216)

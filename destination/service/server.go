@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"fivetran.com/fivetran_sdk/destination/common/benchmark"
-	"fivetran.com/fivetran_sdk/destination/common/constants"
 	csvreader "fivetran.com/fivetran_sdk/destination/common/csv"
 	"fivetran.com/fivetran_sdk/destination/common/log"
 	"fivetran.com/fivetran_sdk/destination/common/types"
@@ -480,19 +479,10 @@ func (s *Server) processEarliestStartFilesForHistoryBatch(
 					if err != nil {
 						return fmt.Errorf("[%s] Failed to make CSV columns for file %s: %w", writeHistoryBatchEarliestStartOp, earliestStartFile, err)
 					}
-					totalRows := 0
-					for {
-						staging, err := conn.StageEarliestStartChunk(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
-						if err != nil {
-							return fmt.Errorf("[%s] StageEarliestStartChunk failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
-						}
-						if staging == nil {
-							break
-						}
-						if err := s.applyEarliestStartChunk(ctx, in, conn, staging, driverColumns); err != nil {
-							return err
-						}
-						totalRows += staging.Rows
+					log.Notice(fmt.Sprintf("[%s] Executing ApplyEarliestStartHistory for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
+					totalRows, err := conn.ApplyEarliestStartHistory(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
+					if err != nil {
+						return fmt.Errorf("[%s] ApplyEarliestStartHistory failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
 					}
 					if totalRows == 0 {
 						logEmptyCSV(&emptyCSVWarnParams{
@@ -501,9 +491,9 @@ func (s *Server) processEarliestStartFilesForHistoryBatch(
 							tableName:  in.Table.Name,
 							fileName:   earliestStartFile,
 						})
-						return nil
+					} else {
+						log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total", writeHistoryBatchEarliestStartOp, earliestStartFile, totalRows))
 					}
-					log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total", writeHistoryBatchEarliestStartOp, earliestStartFile, totalRows))
 					return nil
 				}(); err != nil {
 					return err
@@ -515,34 +505,6 @@ func (s *Server) processEarliestStartFilesForHistoryBatch(
 			return err
 		}
 		log.Notice(fmt.Sprintf("[%s] Completed processing all earliest start files for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
-	}
-	return nil
-}
-
-// applyEarliestStartChunk runs both earliest-start passes against one staged chunk and drops the staging table,
-// see db.DropStagingTable.
-func (s *Server) applyEarliestStartChunk(
-	ctx context.Context,
-	in *pb.WriteHistoryBatchRequest,
-	conn *db.ClickHouseConnection,
-	staging *db.StagingTable,
-	driverColumns *types.DriverColumns,
-) error {
-	mutationFailed := false
-	defer func() { conn.DropStagingTable(ctx, staging, mutationFailed) }()
-	log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s.%s", writeHistoryBatchEarliestStartOp, staging.Rows, in.SchemaName, staging.Name))
-
-	// First pass: hard delete overlapping records
-	log.Notice(fmt.Sprintf("[%s] Executing DeleteOverlappingHistory for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
-	if err := conn.DeleteOverlappingHistory(ctx, in.SchemaName, in.Table, staging); err != nil {
-		mutationFailed = true
-		return fmt.Errorf("[%s] DeleteOverlappingHistory failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
-	}
-
-	// Second pass: close active records
-	log.Notice(fmt.Sprintf("[%s] Executing CloseActiveHistoryRows for %s.%s", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name))
-	if err := conn.CloseActiveHistoryRows(ctx, in.SchemaName, in.Table, staging, driverColumns, constants.FivetranStart); err != nil {
-		return fmt.Errorf("[%s] CloseActiveHistoryRows failed for %s.%s: %w", writeHistoryBatchEarliestStartOp, in.SchemaName, in.Table.Name, err)
 	}
 	return nil
 }
@@ -738,27 +700,10 @@ func (s *Server) processDeleteFiles(
 					if err != nil {
 						return fmt.Errorf("[%s] Failed to make CSV columns for file %s: %w", writeBatchDeleteOp, deleteFile, err)
 					}
-					totalRows := 0
-					for {
-						staging, err := conn.StageDeleteChunk(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
-						if err != nil {
-							return fmt.Errorf("[%s] StageDeleteChunk failed for %s.%s: %w", writeBatchDeleteOp, in.SchemaName, in.Table.Name, err)
-						}
-						if staging == nil {
-							break
-						}
-						if err := func() (err error) {
-							defer func() { conn.DropStagingTable(ctx, staging, err != nil) }()
-							log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s.%s", writeBatchDeleteOp, staging.Rows, in.SchemaName, staging.Name))
-							log.Notice(fmt.Sprintf("[%s] Executing HardDelete for %s.%s", writeBatchDeleteOp, in.SchemaName, in.Table.Name))
-							if err := conn.HardDelete(ctx, in.SchemaName, in.Table, staging); err != nil {
-								return fmt.Errorf("[%s] HardDelete failed for %s.%s: %w", writeBatchDeleteOp, in.SchemaName, in.Table.Name, err)
-							}
-							return nil
-						}(); err != nil {
-							return err
-						}
-						totalRows += staging.Rows
+					log.Notice(fmt.Sprintf("[%s] Executing HardDelete for %s.%s", writeBatchDeleteOp, in.SchemaName, in.Table.Name))
+					totalRows, err := conn.HardDelete(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
+					if err != nil {
+						return fmt.Errorf("[%s] HardDelete failed for %s.%s: %w", writeBatchDeleteOp, in.SchemaName, in.Table.Name, err)
 					}
 					if totalRows == 0 {
 						logEmptyCSV(&emptyCSVWarnParams{
@@ -767,9 +712,9 @@ func (s *Server) processDeleteFiles(
 							tableName:  in.Table.Name,
 							fileName:   deleteFile,
 						})
-						return nil
+					} else {
+						log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total", writeBatchDeleteOp, deleteFile, totalRows))
 					}
-					log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total", writeBatchDeleteOp, deleteFile, totalRows))
 					return nil
 				}(); err != nil {
 					return err
@@ -809,27 +754,10 @@ func (s *Server) processDeleteFilesForHistoryBatch(
 					if err != nil {
 						return fmt.Errorf("[%s] Failed to make CSV columns for file %s: %w", writeHistoryBatchDeleteOp, deleteFile, err)
 					}
-					totalRows := 0
-					for {
-						staging, err := conn.StageHistoryDeleteChunk(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
-						if err != nil {
-							return fmt.Errorf("[%s] StageHistoryDeleteChunk failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
-						}
-						if staging == nil {
-							break
-						}
-						if err := func() error {
-							defer conn.DropStagingTable(ctx, staging, false)
-							log.Notice(fmt.Sprintf("[%s] Staged %d rows in %s.%s", writeHistoryBatchDeleteOp, staging.Rows, in.SchemaName, staging.Name))
-							log.Notice(fmt.Sprintf("[%s] Executing CloseActiveHistoryRows for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
-							if err := conn.CloseActiveHistoryRows(ctx, in.SchemaName, in.Table, staging, driverColumns, constants.FivetranEnd); err != nil {
-								return fmt.Errorf("[%s] CloseActiveHistoryRows failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
-							}
-							return nil
-						}(); err != nil {
-							return err
-						}
-						totalRows += staging.Rows
+					log.Notice(fmt.Sprintf("[%s] Executing CloseDeletedHistoryRows for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
+					totalRows, err := conn.CloseDeletedHistoryRows(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
+					if err != nil {
+						return fmt.Errorf("[%s] CloseDeletedHistoryRows failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
 					}
 					if totalRows == 0 {
 						logEmptyCSV(&emptyCSVWarnParams{
@@ -838,9 +766,9 @@ func (s *Server) processDeleteFilesForHistoryBatch(
 							tableName:  in.Table.Name,
 							fileName:   deleteFile,
 						})
-						return nil
+					} else {
+						log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total", writeHistoryBatchDeleteOp, deleteFile, totalRows))
 					}
-					log.Notice(fmt.Sprintf("[%s] File %s contained %d rows total", writeHistoryBatchDeleteOp, deleteFile, totalRows))
 					return nil
 				}(); err != nil {
 					return err

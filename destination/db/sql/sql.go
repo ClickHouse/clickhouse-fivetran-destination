@@ -279,6 +279,9 @@ func GetSelectByPrimaryKeysQuery(
 	for i, csvRow := range csv {
 		clauseBuilder.WriteRune('(')
 		for j, col := range csvColumns.PrimaryKeys {
+			if col.Index > uint(len(csvRow)) {
+				return "", fmt.Errorf("can't find matching value for primary key with index %d", col.Index)
+			}
 			value, err := values.Value(col.Type, csvRow[col.Index])
 			if err != nil {
 				return "", err
@@ -350,7 +353,7 @@ func GetCreateStagingTableStatement(
 //	    WHERE tgt.`_fivetran_start`>=stg.`_fivetran_start` SETTINGS select_sequential_consistency = 1)
 //	SETTINGS allow_nondeterministic_mutations = 1
 //
-// primaryKeys are the table primary keys as Fivetran defines them; see historyPrimaryKeys.
+// keys are the staged key columns, without _fivetran_start.
 //
 // Replicated tables reject mutations with subqueries unless allow_nondeterministic_mutations is set (the
 // staging table is immutable while the mutation runs, so the result is deterministic). The subquery runs
@@ -359,9 +362,8 @@ func GetCreateStagingTableStatement(
 func GetDeleteOverlappingHistoryStatement(
 	qualifiedTableName QualifiedTableName,
 	qualifiedStagingTableName QualifiedTableName,
-	primaryKeys []string,
+	keys []string,
 ) string {
-	keys := historyPrimaryKeys(primaryKeys)
 	keysWithStart := append(slices.Clone(keys), constants.FivetranStart)
 	return fmt.Sprintf("DELETE FROM %s WHERE (%s) IN (SELECT %s FROM %s AS tgt INNER JOIN %s AS stg ON %s WHERE tgt.%s>=stg.%s SETTINGS select_sequential_consistency = 1) SETTINGS allow_nondeterministic_mutations = 1",
 		qualifiedTableName,
@@ -377,10 +379,9 @@ func GetDeleteOverlappingHistoryStatement(
 
 // GetCloseActiveHistoryRowsStatement closes the active row of every key staged in qualifiedStagingTableName
 // by inserting a new version of it. endColumn is the staged column giving the new _fivetran_end:
-// _fivetran_start of an earliest-start file (the version ends one millisecond before the new one starts) or
-// _fivetran_end of a delete file (used as is). columnNames are all table columns, in table order;
-// primaryKeys are the table primary keys as Fivetran defines them, see historyPrimaryKeys. Sample generated
-// query for an earliest-start file:
+// _fivetran_start of an earliest-start file or _fivetran_end of a delete file. columnNames are all table
+// columns, in table order; keys are the staged key columns, without _fivetran_start. Sample generated query
+// for an earliest-start file:
 //
 //	INSERT INTO `foo`.`bar` (`id`,`name`,`_fivetran_synced`,`_fivetran_start`,`_fivetran_end`,`_fivetran_active`)
 //	SELECT tgt.`id`,tgt.`name`,tgt.`_fivetran_synced` + toIntervalNanosecond(1),
@@ -397,19 +398,11 @@ func GetDeleteOverlappingHistoryStatement(
 //   - now() is not used: _fivetran_synced is the start of Fivetran's sync, truncate compares it against
 //     utc_delete_before, and it would depend on the ClickHouse clock.
 //   - One nanosecond is invisible at the millisecond precision Fivetran writes and compares at.
-//
-// Later operations cannot undo the close:
-//   - a re-delivered version arrives with a newer Fivetran sync time and wins;
-//   - the same batch cannot contain the closed version, its start precedes the earliest start;
-//   - a retry finds the row inactive and inserts nothing;
-//   - update files pick the last row per key by _fivetran_synced, so the closed row wins over same-sync siblings;
-//   - delete files and later earliest-start files only touch active rows;
-//   - truncate compares _fivetran_synced at millisecond precision.
 func GetCloseActiveHistoryRowsStatement(
 	qualifiedTableName QualifiedTableName,
 	qualifiedStagingTableName QualifiedTableName,
 	columnNames []string,
-	primaryKeys []string,
+	keys []string,
 	endColumn string,
 ) (string, error) {
 	end := "stg." + identifier(endColumn)
@@ -442,21 +435,14 @@ func GetCloseActiveHistoryRowsStatement(
 		strings.Join(selectCols, ","),
 		qualifiedTableName,
 		qualifiedStagingTableName,
-		historyStagingJoinCondition(historyPrimaryKeys(primaryKeys)),
+		historyStagingJoinCondition(keys),
 		identifier(constants.FivetranActive),
 	), nil
 }
 
-// historyPrimaryKeys returns the primary keys without _fivetran_start. Fivetran marks it as a primary key in
-// history mode, but keeping it in a key filter turns the earliest-start range into an exact match; see
-// https://github.com/fivetran/fivetran_partner_sdk/blob/main/how-to-handle-history-mode-batch-files.md#earliest_start_files
-func historyPrimaryKeys(primaryKeys []string) []string {
-	return slices.DeleteFunc(slices.Clone(primaryKeys), func(key string) bool { return key == constants.FivetranStart })
-}
-
-func historyStagingJoinCondition(primaryKeys []string) string {
-	conditions := make([]string, 0, len(primaryKeys))
-	for _, pk := range primaryKeys {
+func historyStagingJoinCondition(keys []string) string {
+	conditions := make([]string, 0, len(keys))
+	for _, pk := range keys {
 		conditions = append(conditions, fmt.Sprintf("tgt.%s=stg.%s", identifier(pk), identifier(pk)))
 	}
 	return strings.Join(conditions, " AND ")
@@ -520,7 +506,7 @@ func GetAllMutationsCompletedQuery(
 
 // GetStagingTableInUseQuery tells whether an unfinished mutation of tableName or a running statement
 // references stagingTableName. A statement shows up in system.processes from before its mutation exists until
-// after it finishes. The query excludes itself through its own mention of system.processes. Sample generated query:
+// after it finishes. The query excludes itself through its own mention of system.processes.
 func GetStagingTableInUseQuery(schemaName string, tableName string, stagingTableName string, isLocal bool) string {
 	var mutations, processes string
 	if isLocal {

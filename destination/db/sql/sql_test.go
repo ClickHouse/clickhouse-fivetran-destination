@@ -262,6 +262,14 @@ func TestGetSelectByPrimaryKeysQueryValidation(t *testing.T) {
 	assert.ErrorContains(t, err, "expected non-empty primary keys")
 	_, err = GetSelectByPrimaryKeysQuery(batch, csvCols, fullTableName, false)
 	assert.ErrorContains(t, err, "expected non-empty primary keys")
+
+	withInvalidCol := []*types.CSVColumn{{Index: 5, Name: "id", Type: pb.DataType_LONG, IsPrimaryKey: false}}
+	invalidIndexCSVCols := &types.CSVColumns{
+		All:         withInvalidCol,
+		PrimaryKeys: withInvalidCol,
+	}
+	_, err = GetSelectByPrimaryKeysQuery([][]string{{"foo"}}, invalidIndexCSVCols, fullTableName, false)
+	assert.ErrorContains(t, err, "can't find matching value for primary key with index 5")
 }
 
 func TestGetSelectByPrimaryKeysQuery(t *testing.T) {
@@ -381,12 +389,11 @@ func TestGetDeleteOverlappingHistoryStatement(t *testing.T) {
 		"WHERE tgt.`_fivetran_start`>=stg.`_fivetran_start` SETTINGS select_sequential_consistency = 1) SETTINGS allow_nondeterministic_mutations = 1",
 		GetDeleteOverlappingHistoryStatement(table, staging, []string{"id"}))
 
-	// Fivetran marks _fivetran_start as a primary key in history mode; it must never become an equality filter.
 	assert.Equal(t, "DELETE FROM `foo`.`bar` WHERE (`id`,`name`,`_fivetran_start`) IN ("+
 		"SELECT tgt.`id`,tgt.`name`,tgt.`_fivetran_start` FROM `foo`.`bar` AS tgt "+
 		"INNER JOIN `foo`.`bar_fivetran_tmp_earliest_start_1700000000000` AS stg ON tgt.`id`=stg.`id` AND tgt.`name`=stg.`name` "+
 		"WHERE tgt.`_fivetran_start`>=stg.`_fivetran_start` SETTINGS select_sequential_consistency = 1) SETTINGS allow_nondeterministic_mutations = 1",
-		GetDeleteOverlappingHistoryStatement(table, staging, []string{"id", "name", "_fivetran_start"}))
+		GetDeleteOverlappingHistoryStatement(table, staging, []string{"id", "name"}))
 }
 
 func TestGetCloseActiveHistoryRowsStatement(t *testing.T) {
@@ -394,7 +401,7 @@ func TestGetCloseActiveHistoryRowsStatement(t *testing.T) {
 	staging := QualifiedTableName("`foo`.`bar_fivetran_tmp_earliest_start_1700000000000`")
 	columns := []string{"id", "name", "_fivetran_synced", "_fivetran_start", "_fivetran_end", "_fivetran_active"}
 
-	statement, err := GetCloseActiveHistoryRowsStatement(table, staging, columns, []string{"id", "_fivetran_start"}, "_fivetran_start")
+	statement, err := GetCloseActiveHistoryRowsStatement(table, staging, columns, []string{"id"}, "_fivetran_start")
 	assert.NoError(t, err)
 	assert.Equal(t, "INSERT INTO `foo`.`bar` (`id`,`name`,`_fivetran_synced`,`_fivetran_start`,`_fivetran_end`,`_fivetran_active`) "+
 		"SELECT tgt.`id`,tgt.`name`,tgt.`_fivetran_synced` + toIntervalNanosecond(1),tgt.`_fivetran_start`,stg.`_fivetran_start` - toIntervalMillisecond(1),FALSE "+
@@ -402,7 +409,7 @@ func TestGetCloseActiveHistoryRowsStatement(t *testing.T) {
 		"WHERE tgt.`_fivetran_active`=TRUE", statement)
 
 	deleteStaging := QualifiedTableName("`foo`.`bar_fivetran_tmp_delete_1700000000000`")
-	statement, err = GetCloseActiveHistoryRowsStatement(table, deleteStaging, columns, []string{"id", "_fivetran_start"}, "_fivetran_end")
+	statement, err = GetCloseActiveHistoryRowsStatement(table, deleteStaging, columns, []string{"id"}, "_fivetran_end")
 	assert.NoError(t, err)
 	assert.Equal(t, "INSERT INTO `foo`.`bar` (`id`,`name`,`_fivetran_synced`,`_fivetran_start`,`_fivetran_end`,`_fivetran_active`) "+
 		"SELECT tgt.`id`,tgt.`name`,tgt.`_fivetran_synced` + toIntervalNanosecond(1),tgt.`_fivetran_start`,stg.`_fivetran_end`,FALSE "+
