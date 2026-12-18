@@ -235,8 +235,8 @@ func (conn *ClickHouseConnection) ExecBoolQuery(
 // TRUNCATE, etc.) with the standard envelope: a pre-flight WaitAllNodesAvailable check
 // (warns on failure, non-fatal) followed by ExecStatement, and on failure a
 // WaitAllMutationsCompleted fallback that handles ClickHouse error code 341 (incomplete
-// mutation, typically caused by a replica being unavailable during the ALTER) and rejected
-// same-id retries (code 216) by waiting for the async mutation to finish.
+// mutation, typically caused by a replica being unavailable during the ALTER) by waiting
+// for the async mutation to finish.
 func (conn *ClickHouseConnection) execMutation(
 	ctx context.Context,
 	statement string,
@@ -884,9 +884,6 @@ func (conn *ClickHouseConnection) WaitAllNodesAvailable(
 // one of the nodes went down exactly at the time of the ALTER TABLE statement execution,
 // we will still get the error code 341, which indicates that the mutations will still be completed asynchronously;
 // wait until all the nodes are available again, and all mutations are completed before sending the response.
-//
-// Only errors proving the server accepted the statement trigger the wait, see isMutationAcceptedErr.
-// The wait stops with an error when ctx ends or after max-async-mutations-check-retries.
 func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	ctx context.Context,
 	mutationError error,
@@ -894,11 +891,9 @@ func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	tableName string,
 ) error {
 	// disable this check with the local ClickHouse in a Docker; the result will be always empty there
-	if conn.isLocal || !isMutationAcceptedErr(mutationError) {
+	if conn.isLocal || !isIncompleteMutationErr(mutationError) {
 		return mutationError
 	}
-	log.Warn(fmt.Sprintf("Waiting for the mutations of %s.%s to complete, cause: %v", schemaName, tableName, mutationError))
-
 	// even though we set alter/mutations_sync=3, we check for all nodes availability and log warning if not all nodes are available
 	err := conn.WaitAllNodesAvailable(ctx, schemaName, tableName)
 	if err != nil {
@@ -922,9 +917,8 @@ func (conn *ClickHouseConnection) WaitAllMutationsCompleted(
 	}, string(allMutationsCompleted))
 
 	if err != nil {
-		return fmt.Errorf("error while waiting for all mutations of %s.%s to be completed: %w; initial cause: %w", schemaName, tableName, err, mutationError)
+		return fmt.Errorf("error while waiting for all mutations to be completed: %w; initial cause: %w", err, mutationError)
 	}
-	log.Notice(fmt.Sprintf("Mutations of %s.%s completed after the client stopped waiting; the operation succeeded", schemaName, tableName))
 	return nil
 }
 
@@ -1054,14 +1048,14 @@ func hasDecimalPrefix(colType string) bool {
 	return strings.HasPrefix(colType, "Decimal(") || strings.HasPrefix(colType, "Nullable(Decimal(")
 }
 
-// isMutationAcceptedErr tells whether err is a server reply proving the statement was accepted although the
-// client got an error: code 341 (mutation not finished because replicas are inactive) or code 216 (a retry
-// that reused the query id was rejected because the first attempt is still running). Timeouts and ended
-// contexts are left out on purpose: they look the same whether or not the statement reached the server, so
-// finding no unfinished mutation afterwards would not mean the statement ran.
-func isMutationAcceptedErr(err error) bool {
+// A sample exception: code: 341, message: Mutation is not finished because some replicas are inactive right now
+func isIncompleteMutationErr(err error) bool {
 	var exception *clickhouse.Exception
-	return errors.As(err, &exception) && (exception.Code == 341 || exception.Code == 216)
+	ok := errors.As(err, &exception)
+	if !ok || exception.Code != 341 {
+		return false
+	}
+	return true
 }
 
 // isAccessDeniedErr reports whether err is (or wraps) a ClickHouse
