@@ -14,6 +14,7 @@ import (
 
 	"fivetran.com/fivetran_sdk/destination/common"
 	"fivetran.com/fivetran_sdk/destination/common/benchmark"
+	"fivetran.com/fivetran_sdk/destination/common/constants"
 	csvfile "fivetran.com/fivetran_sdk/destination/common/csv"
 	"fivetran.com/fivetran_sdk/destination/common/fivetran"
 	"fivetran.com/fivetran_sdk/destination/common/flags"
@@ -838,6 +839,106 @@ func (conn *ClickHouseConnection) UpdateBatch(
 		}
 		return totalRows, nil
 	}, string(insertBatchUpdate))
+}
+
+// HardDelete is called when processing "delete" CSVs. See also: sql.GetHardDeleteStatement
+func (conn *ClickHouseConnection) HardDelete(
+	ctx context.Context,
+	schemaName string,
+	table *pb.Table,
+	reader *csvfile.CSVFileReader,
+	csvColumns *types.CSVColumns,
+	driverColumns *types.DriverColumns,
+) (int, error) {
+	return conn.applyStagedChunks(ctx, schemaName, table, reader, driverColumns, "delete", csvColumns.PrimaryKeys, nil,
+		func(staging *stagingTable) (bool, error) {
+			target, stagingName, err := staging.qualifiedNames()
+			if err != nil {
+				return false, err
+			}
+			statement := sql.GetHardDeleteStatement(target, stagingName, staging.orderBy)
+			err = conn.execMutation(ctx, statement, staging.schema, staging.targetTable, hardDelete)
+			return err != nil, err
+		})
+}
+
+// ApplyEarliestStartHistory is called when processing "earliest start" CSVs of history mode: it removes the
+// versions starting at or after the staged _fivetran_start, then closes the active one.
+// See also: sql.GetDeleteOverlappingHistoryStatement, sql.GetCloseActiveHistoryRowsStatement
+func (conn *ClickHouseConnection) ApplyEarliestStartHistory(
+	ctx context.Context,
+	schemaName string,
+	table *pb.Table,
+	reader *csvfile.CSVFileReader,
+	csvColumns *types.CSVColumns,
+	driverColumns *types.DriverColumns,
+) (int, error) {
+	start, err := csvColumns.FindColumn(constants.FivetranStart)
+	if err != nil {
+		return 0, err
+	}
+	return conn.applyStagedChunks(ctx, schemaName, table, reader, driverColumns, "earliest_start", historyKeys(csvColumns), start,
+		func(staging *stagingTable) (bool, error) {
+			target, stagingName, err := staging.qualifiedNames()
+			if err != nil {
+				return false, err
+			}
+			statement := sql.GetDeleteOverlappingHistoryStatement(target, stagingName, staging.orderBy)
+			if err := conn.execMutation(ctx, statement, staging.schema, staging.targetTable, earliestStartDelete); err != nil {
+				return true, err
+			}
+			return false, conn.closeActiveHistoryRows(ctx, staging, driverColumns, constants.FivetranStart)
+		})
+}
+
+// CloseDeletedHistoryRows is called when processing "delete" CSVs of history mode: it closes the active
+// version at the staged _fivetran_end. See also: sql.GetCloseActiveHistoryRowsStatement
+func (conn *ClickHouseConnection) CloseDeletedHistoryRows(
+	ctx context.Context,
+	schemaName string,
+	table *pb.Table,
+	reader *csvfile.CSVFileReader,
+	csvColumns *types.CSVColumns,
+	driverColumns *types.DriverColumns,
+) (int, error) {
+	end, err := csvColumns.FindColumn(constants.FivetranEnd)
+	if err != nil {
+		return 0, err
+	}
+	return conn.applyStagedChunks(ctx, schemaName, table, reader, driverColumns, "delete", historyKeys(csvColumns), end,
+		func(staging *stagingTable) (bool, error) {
+			return false, conn.closeActiveHistoryRows(ctx, staging, driverColumns, constants.FivetranEnd)
+		})
+}
+
+// historyKeys returns the primary keys without _fivetran_start. Fivetran marks it as a primary key in history
+// mode, but matching on it turns the earliest-start range into an exact match; see
+// https://github.com/fivetran/fivetran_partner_sdk/blob/main/how-to-handle-history-mode-batch-files.md#earliest_start_files
+func historyKeys(csvColumns *types.CSVColumns) []*types.CSVColumn {
+	return slices.DeleteFunc(slices.Clone(csvColumns.PrimaryKeys), func(col *types.CSVColumn) bool {
+		return col.Name == constants.FivetranStart
+	})
+}
+
+func (conn *ClickHouseConnection) closeActiveHistoryRows(
+	ctx context.Context,
+	staging *stagingTable,
+	driverColumns *types.DriverColumns,
+	endColumn string,
+) error {
+	target, stagingName, err := staging.qualifiedNames()
+	if err != nil {
+		return err
+	}
+	columnNames := make([]string, 0, len(driverColumns.Columns))
+	for _, col := range driverColumns.Columns {
+		columnNames = append(columnNames, col.Name)
+	}
+	statement, err := sql.GetCloseActiveHistoryRowsStatement(target, stagingName, columnNames, staging.orderBy, endColumn)
+	if err != nil {
+		return err
+	}
+	return conn.ExecStatement(ctx, statement, historyCloseActive, true)
 }
 
 // WaitAllNodesAvailable
