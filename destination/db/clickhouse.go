@@ -891,23 +891,24 @@ func (conn *ClickHouseConnection) ApplyEarliestStartHistory(
 		})
 }
 
-// CloseDeletedHistoryRows is called when processing "delete" CSVs of history mode: it closes the active
-// version at the staged _fivetran_end. See also: sql.GetCloseActiveHistoryRowsStatement
-func (conn *ClickHouseConnection) CloseDeletedHistoryRows(
+// UpdateForEarliestStartHistory is called when processing "delete" CSVs of history mode: it closes the active
+// version at the staged endColumn. See also: sql.GetCloseActiveHistoryRowsStatement
+func (conn *ClickHouseConnection) UpdateForEarliestStartHistory(
 	ctx context.Context,
 	schemaName string,
 	table *pb.Table,
 	reader *csvfile.CSVFileReader,
 	csvColumns *types.CSVColumns,
 	driverColumns *types.DriverColumns,
+	endColumn string,
 ) (int, error) {
-	end, err := csvColumns.FindColumn(constants.FivetranEnd)
+	end, err := csvColumns.FindColumn(endColumn)
 	if err != nil {
 		return 0, err
 	}
 	return conn.applyStagedChunks(ctx, schemaName, table, reader, driverColumns, "delete", historyKeys(csvColumns), end,
 		func(staging *stagingTable) (bool, error) {
-			return false, conn.closeActiveHistoryRows(ctx, staging, driverColumns, constants.FivetranEnd)
+			return false, conn.closeActiveHistoryRows(ctx, staging, driverColumns, endColumn)
 		})
 }
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fivetran.com/fivetran_sdk/destination/common/benchmark"
+	"fivetran.com/fivetran_sdk/destination/common/constants"
 	csvreader "fivetran.com/fivetran_sdk/destination/common/csv"
 	"fivetran.com/fivetran_sdk/destination/common/log"
 	"fivetran.com/fivetran_sdk/destination/common/types"
@@ -754,10 +755,10 @@ func (s *Server) processDeleteFilesForHistoryBatch(
 					if err != nil {
 						return fmt.Errorf("[%s] Failed to make CSV columns for file %s: %w", writeHistoryBatchDeleteOp, deleteFile, err)
 					}
-					log.Notice(fmt.Sprintf("[%s] Executing CloseDeletedHistoryRows for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
-					totalRows, err := conn.CloseDeletedHistoryRows(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns)
+					log.Notice(fmt.Sprintf("[%s] Executing UpdateForEarliestStartHistory for %s.%s", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name))
+					totalRows, err := conn.UpdateForEarliestStartHistory(ctx, in.SchemaName, in.Table, reader, csvColumns, driverColumns, constants.FivetranEnd)
 					if err != nil {
-						return fmt.Errorf("[%s] CloseDeletedHistoryRows failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
+						return fmt.Errorf("[%s] UpdateForEarliestStartHistory failed for %s.%s: %w", writeHistoryBatchDeleteOp, in.SchemaName, in.Table.Name, err)
 					}
 					if totalRows == 0 {
 						logEmptyCSV(&emptyCSVWarnParams{
