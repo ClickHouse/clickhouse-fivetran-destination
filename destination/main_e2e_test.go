@@ -394,6 +394,25 @@ func TestHistoryMode(t *testing.T) {
 		{"5", "name 5", "TODO", "2025-11-10 20:57:00.000000000", "2262-04-11 23:47:16.000000000", "true"}}, dbRecordsCSVStr)
 }
 
+func TestHistoryModeDelete(t *testing.T) {
+	fileName := "input_history_mode_delete.json"
+	tableName := "users_del"
+	startServer(t)
+	runSDKTestCommand(t, fileName)
+	// delete files close the active version at the operation time; id 9 does not exist and is ignored
+	query := fmt.Sprintf("SELECT id, name, status, _fivetran_start, _fivetran_end, _fivetran_active FROM "+testSchema+".%s FINAL ORDER BY id, _fivetran_start FORMAT CSV SETTINGS select_sequential_consistency=1", tableName)
+	dbRecordsCSVStr := runQuery(t, query)
+	assertDatabaseRecords(t, [][]string{
+		{"1", "name 1", "TODO", "2025-11-10 20:57:00.000000000", "2025-11-11 20:56:59.999000000", "false"},
+		{"1", "name 11", "TODO", "2025-11-11 20:57:00.000000000", "2262-04-11 23:47:16.000000000", "true"},
+		{"2", "name 2", "TODO", "2025-11-10 20:57:00.000000000", "2025-11-12 20:57:00.000000000", "false"},
+		{"3", "name 3", "TODO", "2025-11-10 20:57:00.000000000", "2025-11-12 20:57:00.000000000", "false"},
+		{"4", "name 4", "TODO", "2025-11-10 20:57:00.000000000", "2262-04-11 23:47:16.000000000", "true"},
+		{"5", "name 5", "TODO", "2025-11-10 20:57:00.000000000", "2262-04-11 23:47:16.000000000", "true"}}, dbRecordsCSVStr)
+	query = fmt.Sprintf("SELECT count() FROM system.tables WHERE database = '%s' AND name LIKE '%s%%fivetran_tmp%%' FORMAT CSV", testSchema, tableName)
+	require.Equal(t, "0\n", runQuery(t, query), "staging tables left behind")
+}
+
 func TestSchemaMigrationsDDL(t *testing.T) {
 	fileName := "schema_migrations_input_ddl.json"
 	tableName := "transaction"
